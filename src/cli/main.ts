@@ -37,7 +37,10 @@ Usage:
   doom-bot serve [--port 4242] [--heartbeat]     Start the HTTP/SSE Gateway + embedded Control UI
   doom-bot skills                                List discovered workspace & plugin skills
   doom-bot tools                                 List registered tools and their policy actions
-  doom-bot memory [query]                        List or search Markdown memory
+  doom-bot memory [query]                        List or search Markdown + SQLite FTS5 memory
+  doom-bot goal "<objective>"                    Run an autonomous goal loop with verification
+  doom-bot tasks                                 List tasks in the persistent task DAG
+  doom-bot keys                                  List masked API keys stored in the encrypted vault
   doom-bot help                                  Show this help message
 
 Environment:
@@ -182,6 +185,43 @@ async function main(): Promise<void> {
         console.log(`Memory stats: ${stats.total} total (${stats.longTerm} long-term, ${stats.daily} daily)`);
         for (const e of bot.memory.list().slice(-20)) {
           console.log(`- [${e.tier}] ${e.content}`);
+        }
+      }
+      await bot.close();
+      return;
+    }
+
+    case 'goal': {
+      const objective = positional.join(' ').trim();
+      if (!objective) {
+        console.error('Error: missing objective. Example: doom-bot goal "Summarize workspace risks"');
+        process.exitCode = 1;
+        return;
+      }
+      const bot = createDoomBot({ workspaceDir });
+      const res = await bot.goals.runGoal({ objective, sessionId });
+      console.log(JSON.stringify(res, null, 2));
+      await bot.close();
+      return;
+    }
+
+    case 'tasks': {
+      const bot = createDoomBot({ workspaceDir });
+      for (const t of bot.tasks.list()) {
+        console.log(`- [${t.status}] ${t.id} ${t.title} (attempts: ${t.attempts})`);
+      }
+      await bot.close();
+      return;
+    }
+
+    case 'keys': {
+      const bot = createDoomBot({ workspaceDir });
+      const keys = bot.db.listApiKeys();
+      if (!keys.length) {
+        console.log('No encrypted API keys stored. Add one via Control UI Vault (doom-bot serve).');
+      } else {
+        for (const k of keys) {
+          console.log(`- ${k.isActive ? '[ACTIVE] ' : ''}${k.label} (${k.provider}/${k.model}) ${k.keyHint}`);
         }
       }
       await bot.close();

@@ -25,7 +25,8 @@ export { AutonomousRunner, type GoalRunOptions, type GoalRunResult, type Planned
 export { createSubAgentTools } from './tools/subagent-tools.js';
 export { createTaskAndGoalTools } from './tools/task-tools.js';
 export { HeartbeatScheduler, parseHeartbeatIntents } from './scheduler/heartbeat.js';
-export { startGatewayServer, type GatewayOptions, type RunningGateway } from './gateway/server.js';
+export { createGatewayHandler, startGatewayServer, type GatewayOptions, type GatewayRequestHandler, type RunningGateway } from './gateway/server.js';
+export { renderControlUi } from './gateway/ui.js';
 export { McpClient, type McpTransportConfig, type McpToolSchema } from './plugins/mcp/client.js';
 export { createMcpPlugin, type McpPluginOptions } from './plugins/mcp/plugin.js';
 export { DoomDatabase, type StoredKeyMetadata, type DecryptedProviderKey, type HybridSearchHit } from './db/sqlite-store.js';

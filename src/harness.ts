@@ -17,6 +17,7 @@ import { SubAgentManager } from './runtime/subagent-manager.js';
 import { TaskStore } from './runtime/task-store.js';
 import { AutonomousRunner } from './runtime/autonomous-loop.js';
 import { HeartbeatScheduler } from './scheduler/heartbeat.js';
+import { HookRegistry } from './sdk/hooks.js';
 import { PluginManager, type LoadedPluginInfo } from './sdk/manager.js';
 import { createBuiltinTools } from './tools/builtins.js';
 import { createSubAgentTools } from './tools/subagent-tools.js';
@@ -45,6 +46,7 @@ export interface DoomBot {
   readonly config: DoomBotConfig;
   readonly eventBus: EventBus;
   readonly db: DoomDatabase;
+  readonly hooks: HookRegistry;
   readonly identity: IdentityLoader;
   readonly memory: MemoryEngine;
   readonly skills: SkillRegistry;
@@ -59,6 +61,7 @@ export interface DoomBot {
   readonly plugins: PluginManager;
   use: (plugin: DoomPlugin) => Promise<LoadedPluginInfo>;
   run: (input: string | RunOptions) => Promise<OutboundMessage>;
+  reloadModel: () => void;
   getActiveProviderInfo: () => { provider: string; model: string; source: 'vault' | 'env/config'; keyHint?: string };
   setApprovalHandler: (handler: ApprovalHandler | undefined) => void;
   startGateway: (options?: GatewayOptions) => Promise<RunningGateway>;
@@ -89,10 +92,15 @@ export function createDoomBot(options: CreateDoomBotOptions = {}): DoomBot {
   }
 
   const eventBus = new EventBus(500);
+  const hooks = new HookRegistry(eventBus);
   const db = new DoomDatabase({ workspaceDir: config.workspaceDir });
   const identity = new IdentityLoader(config.workspaceDir);
   const memory = new MemoryEngine(config.workspaceDir, eventBus);
   db.syncMemories(memory.list());
+  for (const docName of ['SOUL.md', 'AGENTS.md', 'USER.md', 'HEARTBEAT.md'] as const) {
+    const content = identity.readFile(docName);
+    if (content) db.savePersonalityDoc(docName, content);
+  }
   eventBus.on('memory.write', () => {
     const latest = memory.list().at(-1);
     if (latest) db.upsertMemory(latest);
@@ -119,31 +127,36 @@ export function createDoomBot(options: CreateDoomBotOptions = {}): DoomBot {
     maxChars: config.maxContextChars,
   });
 
-  const activeVaultKey = config.model.instance ? undefined : db.getActiveApiKey();
-  const model = resolveLanguageModel(
-    activeVaultKey
-      ? {
-          ...config.model,
-          provider: activeVaultKey.provider,
-          model: activeVaultKey.model,
-          apiKey: activeVaultKey.apiKey,
-          baseURL: activeVaultKey.baseURL,
-        }
-      : config.model,
-  );
-  const agent = new DoomAgent({
+  const resolveCurrentModel = () => {
+    const activeVaultKey = config.model.instance ? undefined : db.getActiveApiKey();
+    return resolveLanguageModel(
+      activeVaultKey
+        ? {
+            ...config.model,
+            provider: activeVaultKey.provider,
+            model: activeVaultKey.model,
+            apiKey: activeVaultKey.apiKey,
+            baseURL: activeVaultKey.baseURL,
+          }
+        : config.model,
+    );
+  };
+
+  let currentModel = resolveCurrentModel();
+  let currentAgent = new DoomAgent({
     config,
-    model,
+    model: currentModel,
     sessions,
     assembler,
     tools,
     memory,
     eventBus,
+    hooks,
   });
 
   const subAgents = new SubAgentManager({
     config,
-    model,
+    model: currentModel,
     identity,
     memory,
     skills,
@@ -153,6 +166,20 @@ export function createDoomBot(options: CreateDoomBotOptions = {}): DoomBot {
     maxDepth: options.maxSubAgentDepth,
     maxConcurrent: options.maxConcurrentSubAgents,
   });
+
+  const reloadModel = (): void => {
+    currentModel = resolveCurrentModel();
+    currentAgent = new DoomAgent({
+      config,
+      model: currentModel,
+      sessions,
+      assembler,
+      tools,
+      memory,
+      eventBus,
+      hooks,
+    });
+  };
 
   if (options.allowSubAgents !== false) {
     for (const tool of createSubAgentTools(subAgents)) {
@@ -168,16 +195,16 @@ export function createDoomBot(options: CreateDoomBotOptions = {}): DoomBot {
 
   const run = (input: string | RunOptions): Promise<OutboundMessage> => {
     if (typeof input === 'string') {
-      return agent.run({ prompt: input });
+      return currentAgent.run({ prompt: input });
     }
-    return agent.run(input);
+    return currentAgent.run(input);
   };
 
   const scheduler = new HeartbeatScheduler({
     identity,
     eventBus,
     runPrompt: async (prompt, sessionId) => {
-      await agent.run({ prompt, sessionId, source: 'heartbeat' });
+      await currentAgent.run({ prompt, sessionId, source: 'heartbeat' });
     },
   });
 
@@ -187,7 +214,7 @@ export function createDoomBot(options: CreateDoomBotOptions = {}): DoomBot {
     eventBus,
     workspaceDir: config.workspaceDir,
     onMessage: (msg) =>
-      agent.run({
+      currentAgent.run({
         sessionId: `${msg.channel}:${msg.sessionId}`,
         prompt: msg.text,
         source: 'plugin',
@@ -203,13 +230,16 @@ export function createDoomBot(options: CreateDoomBotOptions = {}): DoomBot {
     config,
     eventBus,
     db,
+    hooks,
     identity,
     memory,
     skills,
     policy,
     tools,
     sessions,
-    agent,
+    get agent() {
+      return currentAgent;
+    },
     subAgents,
     tasks,
     goals,
@@ -217,6 +247,7 @@ export function createDoomBot(options: CreateDoomBotOptions = {}): DoomBot {
     plugins,
     use: (plugin) => plugins.load(plugin),
     run,
+    reloadModel,
     getActiveProviderInfo: () => {
       const vault = db.getActiveApiKey();
       if (vault && !config.model.instance) {
