@@ -40,7 +40,7 @@ describe('cli & control-ui & example plugin', () => {
     const gw = await bot.startGateway({ renderControlUi: () => renderControlUi(bot.config.name) });
     try {
       const html = await fetch(`${gw.url}/`).then((r) => r.text());
-      assert.match(html, /Control UI/);
+      assert.match(html, /Autonomous Agent Harness/);
       assert.match(html, /\/api\/chat\/stream/);
 
       await bot.tools.executeDirect(
