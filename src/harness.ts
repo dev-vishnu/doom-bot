@@ -13,10 +13,13 @@ import { DoomAgent, type RunOptions } from './runtime/agent.js';
 import { ContextAssembler } from './runtime/context-assembler.js';
 import { SessionStore } from './runtime/session-store.js';
 import { SubAgentManager } from './runtime/subagent-manager.js';
+import { TaskStore } from './runtime/task-store.js';
+import { AutonomousRunner } from './runtime/autonomous-loop.js';
 import { HeartbeatScheduler } from './scheduler/heartbeat.js';
 import { PluginManager, type LoadedPluginInfo } from './sdk/manager.js';
 import { createBuiltinTools } from './tools/builtins.js';
 import { createSubAgentTools } from './tools/subagent-tools.js';
+import { createTaskAndGoalTools } from './tools/task-tools.js';
 import { ToolRegistry } from './tools/registry.js';
 import { bootstrapWorkspace } from './workspace/bootstrap.js';
 import { IdentityLoader } from './workspace/identity.js';
@@ -48,6 +51,8 @@ export interface DoomBot {
   readonly sessions: SessionStore;
   readonly agent: DoomAgent;
   readonly subAgents: SubAgentManager;
+  readonly tasks: TaskStore;
+  readonly goals: AutonomousRunner;
   readonly scheduler: HeartbeatScheduler;
   readonly plugins: PluginManager;
   use: (plugin: DoomPlugin) => Promise<LoadedPluginInfo>;
@@ -134,6 +139,12 @@ export function createDoomBot(options: CreateDoomBotOptions = {}): DoomBot {
     }
   }
 
+  const tasks = new TaskStore(config.workspaceDir, eventBus);
+  const goals = new AutonomousRunner({ tasks, subAgents, memory, eventBus });
+  for (const tool of createTaskAndGoalTools(tasks, goals)) {
+    tools.register(tool);
+  }
+
   const run = (input: string | RunOptions): Promise<OutboundMessage> => {
     if (typeof input === 'string') {
       return agent.run({ prompt: input });
@@ -178,6 +189,8 @@ export function createDoomBot(options: CreateDoomBotOptions = {}): DoomBot {
     sessions,
     agent,
     subAgents,
+    tasks,
+    goals,
     scheduler,
     plugins,
     use: (plugin) => plugins.load(plugin),
