@@ -1,6 +1,7 @@
 import { isStepCount, streamText, type LanguageModel, type ModelMessage } from 'ai';
 import type { EventBus } from '../core/event-bus.js';
 import type { DoomBotConfig, OutboundMessage, TokenUsage } from '../core/types.js';
+import type { HookRegistry } from '../sdk/hooks.js';
 import type { ToolRegistry } from '../tools/registry.js';
 import type { MemoryEngine } from '../workspace/memory.js';
 import type { ContextAssembler } from './context-assembler.js';
@@ -29,6 +30,7 @@ export class DoomAgent {
   private readonly tools: ToolRegistry;
   private readonly memory: MemoryEngine;
   private readonly eventBus: EventBus;
+  private readonly hooks?: HookRegistry;
   private readonly queue = new TurnQueue();
 
   constructor(options: {
@@ -39,6 +41,7 @@ export class DoomAgent {
     tools: ToolRegistry;
     memory: MemoryEngine;
     eventBus: EventBus;
+    hooks?: HookRegistry;
   }) {
     this.config = options.config;
     this.model = options.model;
@@ -47,6 +50,7 @@ export class DoomAgent {
     this.tools = options.tools;
     this.memory = options.memory;
     this.eventBus = options.eventBus;
+    this.hooks = options.hooks;
   }
 
   run(options: RunOptions): Promise<OutboundMessage> {
@@ -57,11 +61,20 @@ export class DoomAgent {
   private async executeTurn(sessionId: string, options: RunOptions): Promise<OutboundMessage> {
     const startedAt = performance.now();
     const source = options.source ?? 'agent';
+    let effectivePrompt = options.prompt;
 
-    this.eventBus.emit('turn.start', { sessionId, prompt: options.prompt, source });
+    if (this.hooks) {
+      const check = await this.hooks.runBeforeTurn({ sessionId, prompt: effectivePrompt, source });
+      if (check.blocked) {
+        throw new Error(`Turn blocked by hook: ${check.blocked}`);
+      }
+      effectivePrompt = check.prompt;
+    }
+
+    this.eventBus.emit('turn.start', { sessionId, prompt: effectivePrompt, source });
 
     try {
-      const ctx = this.assembler.assemble(options.prompt);
+      const ctx = this.assembler.assemble(effectivePrompt);
       this.eventBus.emit('context.built', {
         sessionId,
         chars: ctx.chars,
@@ -70,7 +83,7 @@ export class DoomAgent {
       });
 
       const history = this.sessions.getMessages(sessionId);
-      const userMessage: ModelMessage = { role: 'user', content: options.prompt };
+      const userMessage: ModelMessage = { role: 'user', content: effectivePrompt };
       const messages: ModelMessage[] = [...history, userMessage];
 
       const aiTools = this.tools.toAiSdkTools({
@@ -142,6 +155,15 @@ export class DoomAgent {
         finishReason: String(finishReason),
         usage,
       };
+
+      if (this.hooks) {
+        await this.hooks.runAfterTurn({
+          sessionId,
+          text: fullText,
+          steps: steps.length,
+          durationMs,
+        });
+      }
 
       this.eventBus.emit('turn.end', output);
       return output;
