@@ -223,6 +223,16 @@ export interface DoomEventMap {
   'plugin.unloaded': { name: string };
   'heartbeat.tick': { timestamp: string; jobsTriggered: number };
   'heartbeat.job': { name: string; ok: boolean; durationMs: number; error?: string };
+  'subagent.spawn': { id: string; parentSessionId: string; role: string; depth: number; mode: 'sync' | 'parallel' | 'background' };
+  'subagent.end': { id: string; parentSessionId: string; role: string; status: 'done' | 'error' | 'killed'; durationMs: number; steps: number };
+  'subagent.error': { id: string; role: string; error: string };
+  'goal.start': { goalId: string; objective: string; taskCount: number };
+  'goal.step': { goalId: string; taskId: string; title: string; status: string; attempt: number };
+  'goal.verify': { goalId: string; taskId: string; passed: boolean; note: string };
+  'goal.end': { goalId: string; objective: string; status: 'done' | 'partial' | 'failed'; completed: number; total: number; durationMs: number };
+  'task.updated': { id: string; title: string; status: string; owner?: string };
+  'hook.blocked': { hook: string; reason: string; target?: string };
+  'mcp.connected': { name: string; transport: 'stdio' | 'http'; tools: number };
 }
 
 export interface TraceEvent<K extends keyof DoomEventMap = keyof DoomEventMap> {
