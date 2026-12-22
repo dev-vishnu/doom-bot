@@ -1,0 +1,210 @@
+import { resolveConfig, type PartialDoomBotConfig } from './core/config.js';
+import { EventBus } from './core/event-bus.js';
+import type {
+  ApprovalHandler,
+  DoomBotConfig,
+  DoomPlugin,
+  OutboundMessage,
+} from './core/types.js';
+import { startGatewayServer, type GatewayOptions, type RunningGateway } from './gateway/server.js';
+import { PolicyEngine } from './policy/engine.js';
+import { resolveLanguageModel } from './providers/resolver.js';
+import { DoomAgent, type RunOptions } from './runtime/agent.js';
+import { ContextAssembler } from './runtime/context-assembler.js';
+import { SessionStore } from './runtime/session-store.js';
+import { HeartbeatScheduler } from './scheduler/heartbeat.js';
+import { PluginManager, type LoadedPluginInfo } from './sdk/manager.js';
+import { createBuiltinTools } from './tools/builtins.js';
+import { ToolRegistry } from './tools/registry.js';
+import { bootstrapWorkspace } from './workspace/bootstrap.js';
+import { IdentityLoader } from './workspace/identity.js';
+import { MemoryEngine } from './workspace/memory.js';
+import { SkillRegistry } from './workspace/skills.js';
+
+export interface DoctorReport {
+  ok: boolean;
+  name: string;
+  workspaceDir: string;
+  provider: string;
+  model: string;
+  files: Record<string, boolean>;
+  tools: number;
+  skills: number;
+  plugins: number;
+  memory: { total: number; longTerm: number; daily: number };
+  warnings: string[];
+}
+
+export interface DoomBot {
+  readonly config: DoomBotConfig;
+  readonly eventBus: EventBus;
+  readonly identity: IdentityLoader;
+  readonly memory: MemoryEngine;
+  readonly skills: SkillRegistry;
+  readonly policy: PolicyEngine;
+  readonly tools: ToolRegistry;
+  readonly sessions: SessionStore;
+  readonly agent: DoomAgent;
+  readonly scheduler: HeartbeatScheduler;
+  readonly plugins: PluginManager;
+  use: (plugin: DoomPlugin) => Promise<LoadedPluginInfo>;
+  run: (input: string | RunOptions) => Promise<OutboundMessage>;
+  setApprovalHandler: (handler: ApprovalHandler | undefined) => void;
+  startGateway: (options?: GatewayOptions) => Promise<RunningGateway>;
+  startHeartbeat: () => void;
+  doctor: () => DoctorReport;
+  close: () => Promise<void>;
+}
+
+export type CreateDoomBotOptions = PartialDoomBotConfig & {
+  model?: PartialDoomBotConfig['model'] & { instance?: DoomBotConfig['model']['instance'] };
+  approvalHandler?: ApprovalHandler;
+  autoBootstrap?: boolean;
+  includeBuiltinTools?: boolean;
+};
+
+/**
+ * Primary entrypoint for Doom Bot — creates a self-contained, snappy,
+ * OpenClaw-inspired agent harness powered by the Vercel AI SDK v7.
+ */
+export function createDoomBot(options: CreateDoomBotOptions = {}): DoomBot {
+  const config = resolveConfig(options);
+
+  if (options.autoBootstrap !== false) {
+    bootstrapWorkspace(config.workspaceDir);
+  }
+
+  const eventBus = new EventBus(500);
+  const identity = new IdentityLoader(config.workspaceDir);
+  const memory = new MemoryEngine(config.workspaceDir, eventBus);
+  const skills = new SkillRegistry(config.workspaceDir);
+  const policy = new PolicyEngine(config.policy, eventBus, options.approvalHandler);
+  const tools = new ToolRegistry(policy, eventBus);
+
+  if (options.includeBuiltinTools !== false) {
+    for (const tool of createBuiltinTools({
+      memory,
+      allowPathEscape: config.policy.allowPathEscape,
+    })) {
+      tools.register(tool);
+    }
+  }
+
+  const sessions = new SessionStore(config.workspaceDir, config.maxSessionMessages, eventBus);
+  const assembler = new ContextAssembler({
+    identity,
+    memory,
+    skills,
+    maxChars: config.maxContextChars,
+  });
+
+  const model = resolveLanguageModel(config.model);
+  const agent = new DoomAgent({
+    config,
+    model,
+    sessions,
+    assembler,
+    tools,
+    memory,
+    eventBus,
+  });
+
+  const run = (input: string | RunOptions): Promise<OutboundMessage> => {
+    if (typeof input === 'string') {
+      return agent.run({ prompt: input });
+    }
+    return agent.run(input);
+  };
+
+  const scheduler = new HeartbeatScheduler({
+    identity,
+    eventBus,
+    runPrompt: async (prompt, sessionId) => {
+      await agent.run({ prompt, sessionId, source: 'heartbeat' });
+    },
+  });
+
+  const plugins = new PluginManager({
+    tools,
+    skills,
+    eventBus,
+    workspaceDir: config.workspaceDir,
+    onMessage: (msg) =>
+      agent.run({
+        sessionId: `${msg.channel}:${msg.sessionId}`,
+        prompt: msg.text,
+        source: 'plugin',
+        metadata: { channel: msg.channel, senderId: msg.senderId, ...msg.metadata },
+      }),
+    onRegisterJob: (job, pluginName) => scheduler.register(job, pluginName),
+    onUnregisterJob: (pluginName) => scheduler.unregisterByPlugin(pluginName),
+  });
+
+  let gatewayHandle: RunningGateway | null = null;
+
+  const bot: DoomBot = {
+    config,
+    eventBus,
+    identity,
+    memory,
+    skills,
+    policy,
+    tools,
+    sessions,
+    agent,
+    scheduler,
+    plugins,
+    use: (plugin) => plugins.load(plugin),
+    run,
+    setApprovalHandler: (handler) => policy.setApprovalHandler(handler),
+    startGateway: async (gwOptions) => {
+      gatewayHandle = await startGatewayServer(bot, gwOptions);
+      return gatewayHandle;
+    },
+    startHeartbeat: () => {
+      scheduler.start(config.heartbeat.intervalMs);
+    },
+    doctor: () => {
+      const files = {
+        'SOUL.md': identity.readFile('SOUL.md').length > 0,
+        'AGENTS.md': identity.readFile('AGENTS.md').length > 0,
+        'USER.md': identity.readFile('USER.md').length > 0,
+        'MEMORY.md': identity.readFile('MEMORY.md').length > 0,
+        'HEARTBEAT.md': identity.readFile('HEARTBEAT.md').length > 0,
+      };
+      const warnings: string[] = [];
+      if (config.model.provider === 'mock') {
+        warnings.push('Using offline mock model. Set DOOM_PROVIDER and API key env var for live LLM calls.');
+      }
+      if (config.policy.allowShellExec) {
+        warnings.push('shell_exec is enabled — ensure workspace is isolated.');
+      }
+      if (config.policy.allowPathEscape) {
+        warnings.push('allowPathEscape is enabled — tools can read/write outside workspaceDir.');
+      }
+      return {
+        ok: files['SOUL.md'] && files['AGENTS.md'],
+        name: config.name,
+        workspaceDir: config.workspaceDir,
+        provider: config.model.provider,
+        model: config.model.model,
+        files,
+        tools: tools.list().length,
+        skills: skills.list().length,
+        plugins: plugins.list().length,
+        memory: memory.stats(),
+        warnings,
+      };
+    },
+    close: async () => {
+      scheduler.stop();
+      await plugins.unloadAll();
+      if (gatewayHandle) {
+        await gatewayHandle.close();
+        gatewayHandle = null;
+      }
+    },
+  };
+
+  return bot;
+}
