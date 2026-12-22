@@ -1,0 +1,154 @@
+import { isStepCount, streamText, type LanguageModel, type ModelMessage } from 'ai';
+import type { EventBus } from '../core/event-bus.js';
+import type { DoomBotConfig, OutboundMessage, TokenUsage } from '../core/types.js';
+import type { ToolRegistry } from '../tools/registry.js';
+import type { MemoryEngine } from '../workspace/memory.js';
+import type { ContextAssembler } from './context-assembler.js';
+import type { SessionStore } from './session-store.js';
+import { TurnQueue } from './turn-queue.js';
+
+export interface RunOptions {
+  sessionId?: string;
+  prompt: string;
+  source?: 'agent' | 'heartbeat' | 'plugin' | 'cli';
+  signal?: AbortSignal;
+  onDelta?: (delta: string) => void;
+  metadata?: Record<string, unknown>;
+}
+
+/**
+ * Stateful Doom Bot Agent Runtime built on Vercel AI SDK v7 (`streamText`).
+ * Uses `instructions`, `stopWhen: isStepCount(maxSteps)`, `maxOutputTokens`,
+ * and persists full `responseMessages` across multi-step tool calls.
+ */
+export class DoomAgent {
+  private readonly config: DoomBotConfig;
+  private readonly model: LanguageModel;
+  private readonly sessions: SessionStore;
+  private readonly assembler: ContextAssembler;
+  private readonly tools: ToolRegistry;
+  private readonly memory: MemoryEngine;
+  private readonly eventBus: EventBus;
+  private readonly queue = new TurnQueue();
+
+  constructor(options: {
+    config: DoomBotConfig;
+    model: LanguageModel;
+    sessions: SessionStore;
+    assembler: ContextAssembler;
+    tools: ToolRegistry;
+    memory: MemoryEngine;
+    eventBus: EventBus;
+  }) {
+    this.config = options.config;
+    this.model = options.model;
+    this.sessions = options.sessions;
+    this.assembler = options.assembler;
+    this.tools = options.tools;
+    this.memory = options.memory;
+    this.eventBus = options.eventBus;
+  }
+
+  run(options: RunOptions): Promise<OutboundMessage> {
+    const sessionId = options.sessionId?.trim() || 'main';
+    return this.queue.enqueue(sessionId, () => this.executeTurn(sessionId, options));
+  }
+
+  private async executeTurn(sessionId: string, options: RunOptions): Promise<OutboundMessage> {
+    const startedAt = performance.now();
+    const source = options.source ?? 'agent';
+
+    this.eventBus.emit('turn.start', { sessionId, prompt: options.prompt, source });
+
+    try {
+      const ctx = this.assembler.assemble(options.prompt);
+      this.eventBus.emit('context.built', {
+        sessionId,
+        chars: ctx.chars,
+        skills: ctx.matchedSkills,
+        memories: ctx.memoryCount,
+      });
+
+      const history = this.sessions.getMessages(sessionId);
+      const userMessage: ModelMessage = { role: 'user', content: options.prompt };
+      const messages: ModelMessage[] = [...history, userMessage];
+
+      const aiTools = this.tools.toAiSdkTools({
+        sessionId,
+        workspaceDir: this.config.workspaceDir,
+        signal: options.signal,
+        metadata: options.metadata,
+        callSource: source,
+      });
+
+      const result = streamText({
+        model: this.model,
+        instructions: ctx.instructions,
+        messages,
+        tools: aiTools,
+        stopWhen: isStepCount(this.config.maxSteps),
+        maxOutputTokens: this.config.model.maxOutputTokens,
+        temperature: this.config.model.temperature,
+        abortSignal: options.signal,
+      });
+
+      let fullText = '';
+      for await (const delta of result.textStream) {
+        fullText += delta;
+        options.onDelta?.(delta);
+        this.eventBus.emit('turn.delta', { sessionId, delta });
+      }
+
+      const [responseMessages, steps, finishReason, rawUsage] = await Promise.all([
+        result.responseMessages,
+        result.steps,
+        result.finishReason,
+        result.totalUsage,
+      ]);
+
+      this.sessions.append(sessionId, [userMessage, ...(responseMessages as ModelMessage[])]);
+      this.sessions.compactIfNeeded(sessionId, (evicted) => {
+        const snippet = evicted
+          .filter((m) => m.role === 'user' || m.role === 'assistant')
+          .slice(-4)
+          .map((m) => `${m.role}: ${typeof m.content === 'string' ? m.content : '[structured]'}`)
+          .join(' | ');
+        if (snippet) {
+          this.memory.remember({
+            content: `Pre-compaction snapshot (${sessionId}): ${snippet.slice(0, 300)}`,
+            tier: 'daily',
+            source: 'compaction-flush',
+            sessionId,
+            tags: ['compaction'],
+          });
+          this.eventBus.emit('memory.flush', { sessionId, savedCount: 1 });
+        }
+      });
+
+      const usage: TokenUsage | undefined = rawUsage
+        ? {
+            inputTokens: rawUsage.inputTokens ?? 0,
+            outputTokens: rawUsage.outputTokens ?? 0,
+            totalTokens: rawUsage.totalTokens ?? (rawUsage.inputTokens ?? 0) + (rawUsage.outputTokens ?? 0),
+          }
+        : undefined;
+
+      const durationMs = Math.round(performance.now() - startedAt);
+      const output: OutboundMessage = {
+        sessionId,
+        text: fullText,
+        steps: steps.length,
+        durationMs,
+        finishReason: String(finishReason),
+        usage,
+      };
+
+      this.eventBus.emit('turn.end', output);
+      return output;
+    } catch (err) {
+      const error = err instanceof Error ? err.message : String(err);
+      this.eventBus.emit('turn.error', { sessionId, error });
+      throw err;
+    }
+  }
+}
