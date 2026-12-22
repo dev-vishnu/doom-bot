@@ -30,4 +30,9 @@ export { McpClient, type McpTransportConfig, type McpToolSchema } from './plugin
 export { createMcpPlugin, type McpPluginOptions } from './plugins/mcp/plugin.js';
 export { DoomDatabase, type StoredKeyMetadata, type DecryptedProviderKey, type HybridSearchHit } from './db/sqlite-store.js';
 export { encryptSecret, decryptSecret, maskSecret, resolveVaultKey, type EncryptedPayload } from './db/crypto.js';
+export { HookRegistry, type BeforeTurnContext, type AfterTurnContext, type BeforeToolContext } from './sdk/hooks.js';
+export { createWebhookChannelPlugin, computeHmacSignature, verifyHmacSignature, type WebhookChannelOptions } from './plugins/channels/webhook.js';
+export { createSlackChannelPlugin, type SlackChannelOptions } from './plugins/channels/slack.js';
+export { createDiscordChannelPlugin, type DiscordChannelOptions } from './plugins/channels/discord.js';
+export { createTelegramChannelPlugin, type TelegramChannelOptions } from './plugins/channels/telegram.js';
 export type * from './core/types.js';
