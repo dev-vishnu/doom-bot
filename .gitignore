@@ -4,6 +4,11 @@ dist/
 .env.*
 !.env.example
 .doom-bot/
+.vault.key
+workspace/.vault.key
+*.db
+*.db-wal
+*.db-shm
 workspace/sessions/
 workspace/memory/*.md
 *.log

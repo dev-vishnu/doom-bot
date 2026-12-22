@@ -28,4 +28,6 @@ export { HeartbeatScheduler, parseHeartbeatIntents } from './scheduler/heartbeat
 export { startGatewayServer, type GatewayOptions, type RunningGateway } from './gateway/server.js';
 export { McpClient, type McpTransportConfig, type McpToolSchema } from './plugins/mcp/client.js';
 export { createMcpPlugin, type McpPluginOptions } from './plugins/mcp/plugin.js';
+export { DoomDatabase, type StoredKeyMetadata, type DecryptedProviderKey, type HybridSearchHit } from './db/sqlite-store.js';
+export { encryptSecret, decryptSecret, maskSecret, resolveVaultKey, type EncryptedPayload } from './db/crypto.js';
 export type * from './core/types.js';

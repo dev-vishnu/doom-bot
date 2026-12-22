@@ -6,6 +6,7 @@ import type {
   DoomPlugin,
   OutboundMessage,
 } from './core/types.js';
+import { DoomDatabase } from './db/sqlite-store.js';
 import { startGatewayServer, type GatewayOptions, type RunningGateway } from './gateway/server.js';
 import { PolicyEngine } from './policy/engine.js';
 import { resolveLanguageModel } from './providers/resolver.js';
@@ -43,6 +44,7 @@ export interface DoctorReport {
 export interface DoomBot {
   readonly config: DoomBotConfig;
   readonly eventBus: EventBus;
+  readonly db: DoomDatabase;
   readonly identity: IdentityLoader;
   readonly memory: MemoryEngine;
   readonly skills: SkillRegistry;
@@ -57,6 +59,7 @@ export interface DoomBot {
   readonly plugins: PluginManager;
   use: (plugin: DoomPlugin) => Promise<LoadedPluginInfo>;
   run: (input: string | RunOptions) => Promise<OutboundMessage>;
+  getActiveProviderInfo: () => { provider: string; model: string; source: 'vault' | 'env/config'; keyHint?: string };
   setApprovalHandler: (handler: ApprovalHandler | undefined) => void;
   startGateway: (options?: GatewayOptions) => Promise<RunningGateway>;
   startHeartbeat: () => void;
@@ -86,8 +89,15 @@ export function createDoomBot(options: CreateDoomBotOptions = {}): DoomBot {
   }
 
   const eventBus = new EventBus(500);
+  const db = new DoomDatabase({ workspaceDir: config.workspaceDir });
   const identity = new IdentityLoader(config.workspaceDir);
   const memory = new MemoryEngine(config.workspaceDir, eventBus);
+  db.syncMemories(memory.list());
+  eventBus.on('memory.write', () => {
+    const latest = memory.list().at(-1);
+    if (latest) db.upsertMemory(latest);
+  });
+
   const skills = new SkillRegistry(config.workspaceDir);
   const policy = new PolicyEngine(config.policy, eventBus, options.approvalHandler);
   const tools = new ToolRegistry(policy, eventBus);
@@ -109,7 +119,18 @@ export function createDoomBot(options: CreateDoomBotOptions = {}): DoomBot {
     maxChars: config.maxContextChars,
   });
 
-  const model = resolveLanguageModel(config.model);
+  const activeVaultKey = config.model.instance ? undefined : db.getActiveApiKey();
+  const model = resolveLanguageModel(
+    activeVaultKey
+      ? {
+          ...config.model,
+          provider: activeVaultKey.provider,
+          model: activeVaultKey.model,
+          apiKey: activeVaultKey.apiKey,
+          baseURL: activeVaultKey.baseURL,
+        }
+      : config.model,
+  );
   const agent = new DoomAgent({
     config,
     model,
@@ -181,6 +202,7 @@ export function createDoomBot(options: CreateDoomBotOptions = {}): DoomBot {
   const bot: DoomBot = {
     config,
     eventBus,
+    db,
     identity,
     memory,
     skills,
@@ -195,6 +217,22 @@ export function createDoomBot(options: CreateDoomBotOptions = {}): DoomBot {
     plugins,
     use: (plugin) => plugins.load(plugin),
     run,
+    getActiveProviderInfo: () => {
+      const vault = db.getActiveApiKey();
+      if (vault && !config.model.instance) {
+        return {
+          provider: vault.provider,
+          model: vault.model,
+          source: 'vault',
+          keyHint: vault.keyHint,
+        };
+      }
+      return {
+        provider: config.model.provider,
+        model: config.model.model,
+        source: 'env/config',
+      };
+    },
     setApprovalHandler: (handler) => policy.setApprovalHandler(handler),
     startGateway: async (gwOptions) => {
       gatewayHandle = await startGatewayServer(bot, gwOptions);
@@ -212,8 +250,8 @@ export function createDoomBot(options: CreateDoomBotOptions = {}): DoomBot {
         'HEARTBEAT.md': identity.readFile('HEARTBEAT.md').length > 0,
       };
       const warnings: string[] = [];
-      if (config.model.provider === 'mock') {
-        warnings.push('Using offline mock model. Set DOOM_PROVIDER and API key env var for live LLM calls.');
+      if (config.model.provider === 'mock' && !db.getActiveApiKey()) {
+        warnings.push('Using offline mock model. Add an encrypted API key in the Control UI Vault or set DOOM_PROVIDER.');
       }
       if (config.policy.allowShellExec) {
         warnings.push('shell_exec is enabled — ensure workspace is isolated.');
@@ -243,6 +281,7 @@ export function createDoomBot(options: CreateDoomBotOptions = {}): DoomBot {
         await gatewayHandle.close();
         gatewayHandle = null;
       }
+      db.close();
     },
   };
 
