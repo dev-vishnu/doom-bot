@@ -26,4 +26,6 @@ export { createSubAgentTools } from './tools/subagent-tools.js';
 export { createTaskAndGoalTools } from './tools/task-tools.js';
 export { HeartbeatScheduler, parseHeartbeatIntents } from './scheduler/heartbeat.js';
 export { startGatewayServer, type GatewayOptions, type RunningGateway } from './gateway/server.js';
+export { McpClient, type McpTransportConfig, type McpToolSchema } from './plugins/mcp/client.js';
+export { createMcpPlugin, type McpPluginOptions } from './plugins/mcp/plugin.js';
 export type * from './core/types.js';
