@@ -12,9 +12,11 @@ import { resolveLanguageModel } from './providers/resolver.js';
 import { DoomAgent, type RunOptions } from './runtime/agent.js';
 import { ContextAssembler } from './runtime/context-assembler.js';
 import { SessionStore } from './runtime/session-store.js';
+import { SubAgentManager } from './runtime/subagent-manager.js';
 import { HeartbeatScheduler } from './scheduler/heartbeat.js';
 import { PluginManager, type LoadedPluginInfo } from './sdk/manager.js';
 import { createBuiltinTools } from './tools/builtins.js';
+import { createSubAgentTools } from './tools/subagent-tools.js';
 import { ToolRegistry } from './tools/registry.js';
 import { bootstrapWorkspace } from './workspace/bootstrap.js';
 import { IdentityLoader } from './workspace/identity.js';
@@ -45,6 +47,7 @@ export interface DoomBot {
   readonly tools: ToolRegistry;
   readonly sessions: SessionStore;
   readonly agent: DoomAgent;
+  readonly subAgents: SubAgentManager;
   readonly scheduler: HeartbeatScheduler;
   readonly plugins: PluginManager;
   use: (plugin: DoomPlugin) => Promise<LoadedPluginInfo>;
@@ -61,6 +64,9 @@ export type CreateDoomBotOptions = PartialDoomBotConfig & {
   approvalHandler?: ApprovalHandler;
   autoBootstrap?: boolean;
   includeBuiltinTools?: boolean;
+  allowSubAgents?: boolean;
+  maxSubAgentDepth?: number;
+  maxConcurrentSubAgents?: number;
 };
 
 /**
@@ -109,6 +115,25 @@ export function createDoomBot(options: CreateDoomBotOptions = {}): DoomBot {
     eventBus,
   });
 
+  const subAgents = new SubAgentManager({
+    config,
+    model,
+    identity,
+    memory,
+    skills,
+    tools,
+    sessions,
+    eventBus,
+    maxDepth: options.maxSubAgentDepth,
+    maxConcurrent: options.maxConcurrentSubAgents,
+  });
+
+  if (options.allowSubAgents !== false) {
+    for (const tool of createSubAgentTools(subAgents)) {
+      tools.register(tool);
+    }
+  }
+
   const run = (input: string | RunOptions): Promise<OutboundMessage> => {
     if (typeof input === 'string') {
       return agent.run({ prompt: input });
@@ -152,6 +177,7 @@ export function createDoomBot(options: CreateDoomBotOptions = {}): DoomBot {
     tools,
     sessions,
     agent,
+    subAgents,
     scheduler,
     plugins,
     use: (plugin) => plugins.load(plugin),
@@ -198,6 +224,7 @@ export function createDoomBot(options: CreateDoomBotOptions = {}): DoomBot {
     },
     close: async () => {
       scheduler.stop();
+      subAgents.killAll();
       await plugins.unloadAll();
       if (gatewayHandle) {
         await gatewayHandle.close();

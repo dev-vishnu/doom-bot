@@ -19,6 +19,8 @@ export { SessionStore } from './runtime/session-store.js';
 export { ContextAssembler } from './runtime/context-assembler.js';
 export { TurnQueue } from './runtime/turn-queue.js';
 export { DoomAgent, type RunOptions } from './runtime/agent.js';
+export { SubAgentManager, type SubAgentSpec, type SubAgentResult, type SubAgentRecord } from './runtime/subagent-manager.js';
+export { createSubAgentTools } from './tools/subagent-tools.js';
 export { HeartbeatScheduler, parseHeartbeatIntents } from './scheduler/heartbeat.js';
 export { startGatewayServer, type GatewayOptions, type RunningGateway } from './gateway/server.js';
 export type * from './core/types.js';
