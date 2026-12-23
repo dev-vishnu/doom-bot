@@ -144,7 +144,7 @@ function inferDefaultModel(provider: DoomBotConfig['model']['provider']): string
     case 'anthropic':
       return 'claude-sonnet-4-0';
     case 'google':
-      return 'gemini-2.5-flash';
+      return 'gemini-3.5-flash-lite';
     case 'openai-compatible':
       return 'llama3.2';
     default:

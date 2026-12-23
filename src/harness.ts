@@ -61,8 +61,9 @@ export interface DoomBot {
   readonly plugins: PluginManager;
   use: (plugin: DoomPlugin) => Promise<LoadedPluginInfo>;
   run: (input: string | RunOptions) => Promise<OutboundMessage>;
+  runAsUser: (userId: string, options: RunOptions) => Promise<OutboundMessage>;
   reloadModel: () => void;
-  getActiveProviderInfo: () => { provider: string; model: string; source: 'vault' | 'env/config'; keyHint?: string };
+  getActiveProviderInfo: (userId?: string) => { provider: string; model: string; source: 'vault' | 'env/config'; keyHint?: string };
   setApprovalHandler: (handler: ApprovalHandler | undefined) => void;
   startGateway: (options?: GatewayOptions) => Promise<RunningGateway>;
   startHeartbeat: () => void;
@@ -169,6 +170,7 @@ export function createDoomBot(options: CreateDoomBotOptions = {}): DoomBot {
 
   const reloadModel = (): void => {
     currentModel = resolveCurrentModel();
+    subAgents.setModel(currentModel);
     currentAgent = new DoomAgent({
       config,
       model: currentModel,
@@ -198,6 +200,84 @@ export function createDoomBot(options: CreateDoomBotOptions = {}): DoomBot {
       return currentAgent.run({ prompt: input });
     }
     return currentAgent.run(input);
+  };
+
+  const runAsUser = async (userId: string, opts: RunOptions): Promise<OutboundMessage> => {
+    const cleanUserId = userId.trim() || 'local';
+    const rawSessionId = opts.sessionId?.trim() || 'main';
+    const scopedSessionId = cleanUserId === 'local' ? rawSessionId : `u:${cleanUserId}:${rawSessionId}`;
+
+    // Restore session messages from SQLite if warm cache is empty (e.g. serverless cold start)
+    if (sessions.getMessages(scopedSessionId).length === 0) {
+      const saved = db.getUserSessionMessages(cleanUserId, rawSessionId);
+      if (saved.length > 0) {
+        sessions.append(scopedSessionId, saved as any[]);
+      }
+    }
+
+    let reply: OutboundMessage;
+    if (cleanUserId === 'local') {
+      reply = await currentAgent.run({ ...opts, sessionId: scopedSessionId });
+    } else {
+      const userVault = config.model.instance ? undefined : db.getActiveApiKey(cleanUserId);
+      const userModel = userVault
+        ? resolveLanguageModel({
+            ...config.model,
+            provider: userVault.provider,
+            model: userVault.model,
+            apiKey: userVault.apiKey,
+            baseURL: userVault.baseURL,
+          })
+        : currentModel;
+
+      // Apply per-user personality docs if customized in SQLite
+      const userAssembler: ContextAssembler = Object.create(assembler);
+      userAssembler.assemble = (prompt: string) => {
+        const base = assembler.assemble(prompt);
+        const overrides: string[] = [];
+        const userSoul = db.getPersonalityDoc('SOUL.md', cleanUserId);
+        const userAgents = db.getPersonalityDoc('AGENTS.md', cleanUserId);
+        const userProfile = db.getPersonalityDoc('USER.md', cleanUserId);
+        if (userSoul) overrides.push(`## Identity (SOUL.md)\n${userSoul}`);
+        if (userAgents) overrides.push(`## Operating Rules (AGENTS.md)\n${userAgents}`);
+        if (userProfile) overrides.push(`## User Profile (USER.md)\n${userProfile}`);
+        const userMemories = db.searchMemories(prompt, { limit: 6, userId: cleanUserId });
+        if (userMemories.length > 0) {
+          overrides.push(
+            `## Relevant Memory\n${userMemories.map((m) => `- [${m.entry.tier}] ${m.entry.content}`).join('\n')}`,
+          );
+        }
+        if (overrides.length === 0) return base;
+        const instructions = overrides.join('\n\n---\n\n');
+        return {
+          ...base,
+          instructions,
+          memoryCount: userMemories.length,
+          chars: instructions.length,
+        };
+      };
+
+      const userAgent = new DoomAgent({
+        config,
+        model: userModel,
+        sessions,
+        assembler: userAssembler,
+        tools,
+        memory,
+        eventBus,
+        hooks,
+      });
+
+      reply = await userAgent.run({
+        ...opts,
+        sessionId: scopedSessionId,
+        metadata: { ...opts.metadata, userId: cleanUserId },
+      });
+    }
+
+    // Persist transcript snapshot in SQLite for cross-device / offline sync
+    db.saveUserSession(cleanUserId, rawSessionId, sessions.getMessages(scopedSessionId));
+    return { ...reply, sessionId: rawSessionId };
   };
 
   const scheduler = new HeartbeatScheduler({
@@ -247,9 +327,10 @@ export function createDoomBot(options: CreateDoomBotOptions = {}): DoomBot {
     plugins,
     use: (plugin) => plugins.load(plugin),
     run,
+    runAsUser,
     reloadModel,
-    getActiveProviderInfo: () => {
-      const vault = db.getActiveApiKey();
+    getActiveProviderInfo: (userId = 'local') => {
+      const vault = db.getActiveApiKey(userId);
       if (vault && !config.model.instance) {
         return {
           provider: vault.provider,

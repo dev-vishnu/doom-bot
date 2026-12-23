@@ -37,13 +37,20 @@ node dist/cli/main.js serve
 
 1. Import **`dev-vishnu/doom-bot`** at [vercel.com/new](https://vercel.com/new).
 2. Add environment variable:
-   - `DOOM_ENCRYPTION_KEY` — generate with `openssl rand -hex 32` (for AES-256-GCM vault stability across cold starts).
+   - `DOOM_ENCRYPTION_KEY` — generate with `openssl rand -hex 32` (keeps AES-256-GCM encrypted API keys & 30-day signed session cookies valid across cold starts).
    - Optional: `DOOM_GATEWAY_TOKEN` to lock `/api/*` behind Bearer auth.
 3. Click **Deploy** — Vercel will automatically redeploy on every merge to `main` and preview every PR.
 
 `vercel.json` routes all requests through [`api/index.ts`](api/index.ts), which reuses the exact same `createGatewayHandler` + `renderControlUi` as the standalone server.
 
-> **Serverless Persistence Note:** On Vercel, SQLite & Markdown files use `/tmp/doom-workspace` (ephemeral across cold starts). For durable multi-region cloud persistence of encrypted API keys and memories, back `DoomDatabase` with a hosted database (e.g., Turso/libSQL or Vercel Postgres/Neon) — local/VPS/Docker deployments persist directly to `workspace/doom.db` and `workspace/*.md`.
+### Accounts, Multi-Session & Offline Support
+
+- **Built-in Email/Password Auth**: Zero external OAuth setup required — passwords are hashed with Node.js `crypto.scrypt` + per-user random salt and verified with `timingSafeEqual`. Sessions persist for **30 days** via signed `HttpOnly` cookies.
+- **Per-User Encryption**: Each account gets a cryptographically derived AES-256-GCM key (`HMAC-SHA256(masterKey, userId)`) isolating API keys, encrypted `X-Doom-Key-Envelope` tokens, SQLite FTS5 memories, persona docs, and chat sessions.
+- **Multi-Session Chat**: Switch between saved conversations or start a new one from the session dropdown; transcripts persist in SQLite and are cached locally per account.
+- **Offline PWA**: Serves `/manifest.webmanifest` and a network-first Service Worker (`/sw.js`, never caches `/api/*`). Prompts sent while offline queue in a per-user local outbox and auto-sync when reconnected.
+
+> **Serverless Persistence Note:** Vercel serverless **wipes `/tmp/doom-workspace/doom.db` on every redeployment and cold start**. Local/VPS/Docker deployments persist directly to `workspace/doom.db` and `workspace/*.md`. For durable cloud accounts/keys/sessions across Vercel redeploys, connect a hosted database (e.g., Turso/libSQL or Neon Postgres) via the Vercel Storage tab.
 
 ## CLI Commands
 
