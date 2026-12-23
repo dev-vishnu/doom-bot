@@ -33,13 +33,22 @@ node dist/cli/main.js doctor
 node dist/cli/main.js serve
 ```
 
-## Deploy to Vercel
+## Deploy to Vercel (Auto-Deploy on Merge to `main`)
 
-1. Import **`dev-vishnu/doom-bot`** at [vercel.com/new](https://vercel.com/new) (or run `vercel --prod` after logging in).
-2. Add environment variable:
-   - `DOOM_ENCRYPTION_KEY` — generate with `openssl rand -hex 32` (required to encrypt/decrypt keys stored in the Vault consistently across cold starts).
-   - Optional: `DOOM_GATEWAY_TOKEN` to lock `/api/*` behind Bearer auth.
-3. `vercel.json` routes all requests through [`api/index.ts`](api/index.ts), which reuses the exact same `createGatewayHandler` + `renderControlUi` as the standalone server.
+Merging to `main` triggers [`.github/workflows/deploy-vercel.yml`](.github/workflows/deploy-vercel.yml), which runs `npm run typecheck`, `npm test`, and then deploys to Vercel production.
+
+Add these secrets under **GitHub Repo → Settings → Secrets and variables → Actions**:
+
+| Secret | Required | Where to get it |
+| --- | --- | --- |
+| `VERCEL_TOKEN` | Yes | [vercel.com/account/tokens](https://vercel.com/account/tokens) |
+| `VERCEL_ORG_ID` | Optional (recommended) | Vercel project `.vercel/project.json` or Team Settings |
+| `VERCEL_PROJECT_ID` | Optional (recommended) | Vercel project Settings → General |
+| `DOOM_ENCRYPTION_KEY` | Recommended | `openssl rand -hex 32` (also add in Vercel Project Env Vars for AES-256-GCM vault stability across cold starts) |
+
+> **Zero-secrets alternative:** You can also import **`dev-vishnu/doom-bot`** at [vercel.com/new](https://vercel.com/new), set `DOOM_ENCRYPTION_KEY` in Vercel Environment Variables, and Vercel's native GitHub integration will auto-deploy every push to `main` (and preview every PR).
+
+`vercel.json` routes all requests through [`api/index.ts`](api/index.ts), which reuses the exact same `createGatewayHandler` + `renderControlUi` as the standalone server.
 
 > **Serverless Persistence Note:** On Vercel, SQLite & Markdown files use `/tmp/doom-workspace` (ephemeral across cold starts). For durable multi-region cloud persistence of encrypted API keys and memories, back `DoomDatabase` with a hosted database (e.g., Turso/libSQL or Vercel Postgres/Neon) — local/VPS/Docker deployments persist directly to `workspace/doom.db` and `workspace/*.md`.
 
