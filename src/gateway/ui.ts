@@ -1536,6 +1536,34 @@ export function renderControlUi(botName = 'Doom Bot'): string {
       setMsg(document.getElementById('wsStatus'), 'Saved.', 'ok');
     });
 
+    let traceEs = null;
+    let tracesLoaded = false;
+    function stopLogsStream() {
+      if (traceEs) {
+        traceEs.close();
+        traceEs = null;
+      }
+    }
+    async function startLogsTab() {
+      if (!tracesLoaded) {
+        tracesLoaded = true;
+        try {
+          const d = await fetch('/api/traces?limit=25', { headers: authHeaders() }).then((r) => r.json());
+          logsList.innerHTML = '';
+          (d.events || []).forEach(appendLog);
+        } catch {}
+      }
+      if (!traceEs && navigator.onLine) {
+        try {
+          traceEs = new EventSource('/api/traces/stream');
+          traceEs.onmessage = (m) => { try { appendLog(JSON.parse(m.data)); } catch {} };
+        } catch {}
+      }
+    }
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) stopLogsStream();
+    });
+
     document.querySelectorAll('.tab').forEach((btn) => {
       btn.addEventListener('click', () => {
         document.querySelectorAll('.tab').forEach((b) => b.classList.remove('active'));
@@ -1543,6 +1571,8 @@ export function renderControlUi(botName = 'Doom Bot'): string {
         ['keys', 'agents', 'goals', 'memory', 'persona', 'logs', 'tools'].forEach((id) => {
           document.getElementById('tab-' + id).classList.toggle('hidden', id !== btn.dataset.tab);
         });
+        if (btn.dataset.tab === 'logs') startLogsTab();
+        else stopLogsStream();
         if (btn.dataset.tab === 'keys') loadKeys();
         if (btn.dataset.tab === 'agents') loadSubAgents();
         if (btn.dataset.tab === 'goals') loadTasks();
@@ -1672,7 +1702,9 @@ export function renderControlUi(botName = 'Doom Bot'): string {
         if (finalText) {
           appendCachedMessage(sid, { role: 'assistant', content: finalText, meta: finalMeta, isError: hadError });
         }
-        if (!hadError) loadSessions(sid);
+        if (!hadError && !sessionsCache.some((s) => s && s.sessionId === sid)) {
+          loadSessions(sid);
+        }
       } catch (err) {
         if (!navigator.onLine || (err && err.name === 'TypeError')) {
           botMsg.wrap.remove();
@@ -1708,16 +1740,25 @@ export function renderControlUi(botName = 'Doom Bot'): string {
     }
 
     (async () => {
+      // Paint immediately from local cache so first load feels instant.
+      const last = lsGet('doom:last_user', null);
+      if (last && last.user) {
+        currentUser = last.user;
+        currentUserId = last.user.id;
+        renderUserChip();
+      }
+      const cachedBadge = lsGet(cacheKey('badge'), '');
+      if (cachedBadge) document.getElementById('modelBadge').textContent = cachedBadge;
+      const initialSid = lsGet(cacheKey('active_session'), 'main');
+      sessionsCache = lsGet(cacheKey('sessions'), []);
+      populateSessionSelect(initialSid);
+      renderMessageList(getCachedMessages(initialSid));
+
+      // Refresh auth and state in parallel without blocking UI paint.
       await loadAuth();
-      await Promise.all([refreshHealth(), loadKeys(), loadSessions()]);
-      await loadSessionMessages(sessionEl.value || 'main');
+      const targetSid = sessionEl.value || initialSid || 'main';
+      await Promise.all([refreshHealth(), loadKeys(), loadSessions(targetSid), loadSessionMessages(targetSid)]);
       if (navigator.onLine) flushOutbox();
-      try {
-        const d = await fetch('/api/traces?limit=25', { headers: authHeaders() }).then((r) => r.json());
-        (d.events || []).forEach(appendLog);
-        const es = new EventSource('/api/traces/stream');
-        es.onmessage = (m) => { try { appendLog(JSON.parse(m.data)); } catch {} };
-      } catch {}
     })();
   </script>
 </body>

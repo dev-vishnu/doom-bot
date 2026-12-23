@@ -4,8 +4,8 @@ import type { DoomBotConfig, OutboundMessage, TokenUsage } from '../core/types.j
 import type { HookRegistry } from '../sdk/hooks.js';
 import type { ToolRegistry } from '../tools/registry.js';
 import type { MemoryEngine } from '../workspace/memory.js';
-import type { ContextAssembler } from './context-assembler.js';
-import type { SessionStore } from './session-store.js';
+import { hashPrefix, type ContextAssembler } from './context-assembler.js';
+import { buildCompactionSummary, pruneMessagesForModel, type SessionStore } from './session-store.js';
 import { TurnQueue } from './turn-queue.js';
 
 export interface RunOptions {
@@ -19,8 +19,10 @@ export interface RunOptions {
 
 /**
  * Stateful Doom Bot Agent Runtime built on Vercel AI SDK v7 (`streamText`).
- * Uses `instructions`, `stopWhen: isStepCount(maxSteps)`, `maxOutputTokens`,
- * and persists full `responseMessages` across multi-step tool calls.
+ * Uses a cache-prefix-stable layout (`instructions` + deterministic eager tool
+ * list with native `deferLoading` + `toolSearch`), tool-result pruning,
+ * `stopWhen: isStepCount(maxSteps)`, `maxOutputTokens`, and persists clean
+ * `responseMessages` across multi-step tool calls.
  */
 export class DoomAgent {
   private readonly config: DoomBotConfig;
@@ -75,23 +77,55 @@ export class DoomAgent {
 
     try {
       const ctx = this.assembler.assemble(effectivePrompt);
+      const history = this.sessions.getMessages(sessionId);
+      // Persist the clean user prompt, but send volatile skills/memories only
+      // on the in-flight turn so the [tools + instructions + history] prefix
+      // stays byte-identical across turns for provider KV/prompt caching.
+      const userMessage: ModelMessage = { role: 'user', content: effectivePrompt };
+      const inFlightUserMessage: ModelMessage = ctx.dynamicContext
+        ? {
+            role: 'user',
+            content: `${effectivePrompt}\n\n<turn_context>\n${ctx.dynamicContext}\n</turn_context>`,
+          }
+        : userMessage;
+      const messages = pruneMessagesForModel([...history, inFlightUserMessage]);
+
+      const aiTools = this.tools.toAiSdkTools(
+        {
+          sessionId,
+          workspaceDir: this.config.workspaceDir,
+          signal: options.signal,
+          metadata: options.metadata,
+          callSource: source,
+        },
+        {
+          pruneDenied: true,
+          deferTools: true,
+          promoteByPrompt: false,
+        },
+      );
+
+      let toolsEager = 0;
+      let toolsDeferred = 0;
+      const eagerNames: string[] = [];
+      for (const [name, t] of Object.entries(aiTools)) {
+        if ((t as { deferLoading?: boolean }).deferLoading) {
+          toolsDeferred++;
+        } else {
+          toolsEager++;
+          eagerNames.push(name);
+        }
+      }
+      const prefixHash = hashPrefix(`${eagerNames.join(',')}\n---\n${ctx.instructions}`);
+
       this.eventBus.emit('context.built', {
         sessionId,
         chars: ctx.chars,
         skills: ctx.matchedSkills,
         memories: ctx.memoryCount,
-      });
-
-      const history = this.sessions.getMessages(sessionId);
-      const userMessage: ModelMessage = { role: 'user', content: effectivePrompt };
-      const messages: ModelMessage[] = [...history, userMessage];
-
-      const aiTools = this.tools.toAiSdkTools({
-        sessionId,
-        workspaceDir: this.config.workspaceDir,
-        signal: options.signal,
-        metadata: options.metadata,
-        callSource: source,
+        toolsEager,
+        toolsDeferred,
+        prefixHash,
       });
 
       const result = streamText({
@@ -130,14 +164,10 @@ export class DoomAgent {
 
       this.sessions.append(sessionId, [userMessage, ...(responseMessages as ModelMessage[])]);
       this.sessions.compactIfNeeded(sessionId, (evicted) => {
-        const snippet = evicted
-          .filter((m) => m.role === 'user' || m.role === 'assistant')
-          .slice(-4)
-          .map((m) => `${m.role}: ${typeof m.content === 'string' ? m.content : '[structured]'}`)
-          .join(' | ');
+        const snippet = buildCompactionSummary(evicted);
         if (snippet) {
           this.memory.remember({
-            content: `Pre-compaction snapshot (${sessionId}): ${snippet.slice(0, 300)}`,
+            content: `Pre-compaction summary (${sessionId}): ${snippet}`,
             tier: 'daily',
             source: 'compaction-flush',
             sessionId,
