@@ -169,6 +169,7 @@ export function createDoomBot(options: CreateDoomBotOptions = {}): DoomBot {
 
   const reloadModel = (): void => {
     currentModel = resolveCurrentModel();
+    subAgents.setModel(currentModel);
     currentAgent = new DoomAgent({
       config,
       model: currentModel,

@@ -15,12 +15,14 @@ describe('gateway/vault, subagents, goals, fts5 memory & UI', () => {
     const gw = await bot.startGateway({ renderControlUi: () => renderControlUi(bot.config.name) });
 
     try {
-      // UI serves all new tabs
+      // UI serves clean minimal tabs without marketing jargon
       const html = await fetch(`${gw.url}/`).then((r) => r.text());
-      assert.match(html, /API Vault/);
-      assert.match(html, /Sub-Agents/);
-      assert.match(html, /Goals/);
-      assert.match(html, /AES-256-GCM/);
+      assert.match(html, />Keys</);
+      assert.match(html, />Agents</);
+      assert.match(html, />Goals</);
+      assert.match(html, /gemini-3\.5-flash-lite/);
+      assert.match(html, /mobile-toggle/);
+      assert.doesNotMatch(html, /openclaw/i);
 
       // Store encrypted API key
       const created = await fetch(`${gw.url}/api/keys`, {
@@ -45,6 +47,10 @@ describe('gateway/vault, subagents, goals, fts5 memory & UI', () => {
       // GET /api/keys returns ONLY masked hints
       const listed = await fetch(`${gw.url}/api/keys`).then((r) => r.text());
       assert.ok(!listed.includes('never-leak'));
+
+      // Delete fake OpenAI key -> both agent & subAgents fall back cleanly to mock/env
+      await fetch(`${gw.url}/api/keys/${created.key.id}`, { method: 'DELETE' });
+      assert.equal(bot.getActiveProviderInfo().source, 'env/config');
 
       // Spawn sub-agent via API
       const sa = await fetch(`${gw.url}/api/subagents/spawn`, {
@@ -74,10 +80,6 @@ describe('gateway/vault, subagents, goals, fts5 memory & UI', () => {
         body: JSON.stringify({ content: '# Synced Soul\nDirect and fast.' }),
       });
       assert.equal(bot.db.getPersonalityDoc('SOUL.md'), '# Synced Soul\nDirect and fast.');
-
-      // Delete key falls back cleanly to mock/env
-      await fetch(`${gw.url}/api/keys/${created.key.id}`, { method: 'DELETE' });
-      assert.equal(bot.getActiveProviderInfo().source, 'env/config');
     } finally {
       await bot.close();
     }
