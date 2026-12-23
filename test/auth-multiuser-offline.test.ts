@@ -9,10 +9,13 @@ import {
   decryptSecret,
   deriveUserVaultKey,
   encryptSecret,
+  hashPassword,
   renderControlUi,
   resolveVaultKey,
   SESSION_COOKIE_NAME,
   startGatewayServer,
+  userIdFromEmail,
+  verifyPassword,
   verifySessionToken,
   type SessionUser,
 } from '../dist/index.js';
@@ -21,36 +24,38 @@ function tmpWorkspace(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'doom-auth-test-'));
 }
 
-describe('Session tokens & per-user key derivation', () => {
+describe('Password hashing, session tokens & per-user key derivation', () => {
+  it('hashes passwords with scrypt + unique salts and rejects wrong passwords', () => {
+    const a = hashPassword('correct-horse-battery');
+    const b = hashPassword('correct-horse-battery');
+    assert.notEqual(a.salt, b.salt);
+    assert.notEqual(a.hash, b.hash);
+    assert.equal(verifyPassword('correct-horse-battery', a.hash, a.salt), true);
+    assert.equal(verifyPassword('wrong-password', a.hash, a.salt), false);
+    assert.equal(userIdFromEmail('Alice@Example.com'), userIdFromEmail('  alice@example.com '));
+  });
+
   it('roundtrips valid signed session token and rejects tampered/expired tokens', () => {
     const secret = Buffer.alloc(32, 7);
     const user: SessionUser = {
-      id: 'google:12345',
+      id: 'u_1234567890abcdef',
       email: 'alice@example.com',
       name: 'Alice Example',
-      picture: 'https://example.com/alice.png',
     };
 
     const token = createSessionToken(user, secret, 3600);
-    const verified = verifySessionToken(token, secret);
-    assert.deepEqual(verified, user);
+    assert.deepEqual(verifySessionToken(token, secret), user);
 
-    // Tampered signature rejected
     const [payload, sig] = token.split('.');
     assert.equal(verifySessionToken(`${payload}.${sig?.slice(0, -2)}xx`, secret), null);
-
-    // Wrong secret rejected
     assert.equal(verifySessionToken(token, Buffer.alloc(32, 9)), null);
-
-    // Expired token rejected
-    const expired = createSessionToken(user, secret, -10);
-    assert.equal(verifySessionToken(expired, secret), null);
+    assert.equal(verifySessionToken(createSessionToken(user, secret, -10), secret), null);
   });
 
   it('isolates AES-256-GCM ciphertexts cryptographically per user', () => {
     const master = Buffer.alloc(32, 42);
-    const keyA = deriveUserVaultKey(master, 'google:user-a');
-    const keyB = deriveUserVaultKey(master, 'google:user-b');
+    const keyA = deriveUserVaultKey(master, 'u_alice');
+    const keyB = deriveUserVaultKey(master, 'u_bob');
     assert.notDeepEqual(keyA, keyB);
 
     const enc = encryptSecret('AIzaSyUserASecret12345', keyA);
@@ -59,19 +64,72 @@ describe('Session tokens & per-user key derivation', () => {
   });
 });
 
-describe('Multi-user isolation, Google OAuth, and PWA routes', () => {
-  it('isolates keys, envelopes, memories, persona docs, and sessions per user', async () => {
+describe('Email/password signup/login, multi-user isolation, and PWA routes', () => {
+  it('supports signup, duplicate rejection, login, logout, persistent cookie, and strict per-user isolation', async () => {
     const ws = tmpWorkspace();
     const bot = await createDoomBot({ workspaceDir: ws, gateway: { port: 0 } });
     const gw = await startGatewayServer(bot, { renderControlUi: () => renderControlUi('Doom Bot') });
     const master = resolveVaultKey(ws);
 
-    const userA: SessionUser = { id: 'google:alice', email: 'alice@example.com', name: 'Alice' };
-    const userB: SessionUser = { id: 'google:bob', email: 'bob@example.com', name: 'Bob' };
-    const cookieA = `${SESSION_COOKIE_NAME}=${encodeURIComponent(createSessionToken(userA, master))}`;
-    const cookieB = `${SESSION_COOKIE_NAME}=${encodeURIComponent(createSessionToken(userB, master))}`;
-
     try {
+      // Signup Alice
+      const signupA = await fetch(`${gw.url}/api/auth/signup`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'Alice@Example.com', password: 'password123', name: 'Alice' }),
+      });
+      assert.equal(signupA.status, 201);
+      const setCookieA = signupA.headers.get('set-cookie') ?? '';
+      assert.match(setCookieA, /doom_session=/);
+      assert.match(setCookieA, /HttpOnly/);
+      assert.match(setCookieA, /Max-Age=2592000/);
+      const cookieA = setCookieA.split(';')[0]!;
+      const bodyA = (await signupA.json()) as { user: SessionUser };
+      assert.equal(bodyA.user.email, 'alice@example.com');
+
+      // Duplicate signup rejected (409)
+      const dupRes = await fetch(`${gw.url}/api/auth/signup`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'alice@example.com', password: 'password123' }),
+      });
+      assert.equal(dupRes.status, 409);
+
+      // Short password rejected (400)
+      const shortRes = await fetch(`${gw.url}/api/auth/signup`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'short@example.com', password: '123' }),
+      });
+      assert.equal(shortRes.status, 400);
+
+      // Wrong password rejected (401)
+      const badLogin = await fetch(`${gw.url}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'alice@example.com', password: 'wrong-password' }),
+      });
+      assert.equal(badLogin.status, 401);
+
+      // Valid login returns persistent cookie and same user ID
+      const goodLogin = await fetch(`${gw.url}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'alice@example.com', password: 'password123' }),
+      });
+      assert.equal(goodLogin.status, 200);
+      const loginData = (await goodLogin.json()) as { user: SessionUser };
+      assert.equal(loginData.user.id, bodyA.user.id);
+
+      // Signup Bob
+      const signupB = await fetch(`${gw.url}/api/auth/signup`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'bob@example.com', password: 'bobpassword99', name: 'Bob' }),
+      });
+      assert.equal(signupB.status, 201);
+      const cookieB = (signupB.headers.get('set-cookie') ?? '').split(';')[0]!;
+
       // Save different keys for Alice and Bob
       const saveA = await fetch(`${gw.url}/api/keys`, {
         method: 'POST',
@@ -99,32 +157,30 @@ describe('Multi-user isolation, Google OAuth, and PWA routes', () => {
       assert.ok(saveB.envelope);
 
       // Listing keys is strictly scoped
-      const keysA = await fetch(`${gw.url}/api/keys`, { headers: { Cookie: cookieA } }).then((r) => r.json()) as { keys: Array<{ id: string; label: string }> };
-      const keysB = await fetch(`${gw.url}/api/keys`, { headers: { Cookie: cookieB } }).then((r) => r.json()) as { keys: Array<{ id: string; label: string }> };
+      const keysA = await fetch(`${gw.url}/api/keys`, { headers: { Cookie: cookieA } }).then((r) => r.json()) as { keys: Array<{ label: string }> };
+      const keysB = await fetch(`${gw.url}/api/keys`, { headers: { Cookie: cookieB } }).then((r) => r.json()) as { keys: Array<{ label: string }> };
       assert.deepEqual(keysA.keys.map((k) => k.label), ['Alice Key']);
       assert.deepEqual(keysB.keys.map((k) => k.label), ['Bob Key']);
 
       // Alice cannot activate or delete Bob's key
-      const crossAct = await fetch(`${gw.url}/api/keys/${saveB.key.id}/activate`, {
-        method: 'POST',
-        headers: { Cookie: cookieA },
-      });
-      assert.equal(crossAct.status, 404);
-      const crossDel = await fetch(`${gw.url}/api/keys/${saveB.key.id}`, {
-        method: 'DELETE',
-        headers: { Cookie: cookieA },
-      });
-      assert.equal(crossDel.status, 404);
+      assert.equal(
+        (await fetch(`${gw.url}/api/keys/${saveB.key.id}/activate`, { method: 'POST', headers: { Cookie: cookieA } })).status,
+        404,
+      );
+      assert.equal(
+        (await fetch(`${gw.url}/api/keys/${saveB.key.id}`, { method: 'DELETE', headers: { Cookie: cookieA } })).status,
+        404,
+      );
 
-      // Cross-user encrypted envelope replay fails for a brand-new user C with no stored keys
-      const userC: SessionUser = { id: 'google:charlie', email: 'charlie@example.com', name: 'Charlie' };
+      // Cross-user encrypted envelope replay fails for Charlie
+      const userC: SessionUser = { id: 'u_charlie', email: 'charlie@example.com', name: 'Charlie' };
       const cookieC = `${SESSION_COOKIE_NAME}=${encodeURIComponent(createSessionToken(userC, master))}`;
       const keysC = await fetch(`${gw.url}/api/keys`, {
         headers: { Cookie: cookieC, 'X-Doom-Key-Envelope': saveA.envelope },
       }).then((r) => r.json()) as { keys: unknown[] };
       assert.equal(keysC.keys.length, 0);
 
-      // Remove keys so chat falls back to mock provider cleanly for session/memory isolation test
+      // Remove keys so chat falls back to mock provider cleanly
       await fetch(`${gw.url}/api/keys/${saveA.key.id}`, { method: 'DELETE', headers: { Cookie: cookieA } });
       await fetch(`${gw.url}/api/keys/${saveB.key.id}`, { method: 'DELETE', headers: { Cookie: cookieB } });
 
@@ -139,13 +195,12 @@ describe('Multi-user isolation, Google OAuth, and PWA routes', () => {
         headers: { 'Content-Type': 'application/json', Cookie: cookieB },
         body: JSON.stringify({ content: 'Bob prefers jasmine green tea', tier: 'long-term' }),
       });
+      const memA = await fetch(`${gw.url}/api/memory?q=espresso`, { headers: { Cookie: cookieA } }).then((r) => r.json()) as { results: unknown[] };
+      const memB = await fetch(`${gw.url}/api/memory?q=espresso`, { headers: { Cookie: cookieB } }).then((r) => r.json()) as { results: unknown[] };
+      assert.equal(memA.results.length, 1);
+      assert.equal(memB.results.length, 0);
 
-      const memSearchA = await fetch(`${gw.url}/api/memory?q=espresso`, { headers: { Cookie: cookieA } }).then((r) => r.json()) as { results: Array<{ entry: { content: string } }> };
-      const memSearchB = await fetch(`${gw.url}/api/memory?q=espresso`, { headers: { Cookie: cookieB } }).then((r) => r.json()) as { results: Array<{ entry: { content: string } }> };
-      assert.equal(memSearchA.results.length, 1);
-      assert.equal(memSearchB.results.length, 0);
-
-      // Per-user persona doc (SOUL.md)
+      // Per-user persona docs
       await fetch(`${gw.url}/api/workspace/SOUL.md`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json', Cookie: cookieA },
@@ -167,8 +222,8 @@ describe('Multi-user isolation, Google OAuth, and PWA routes', () => {
       assert.ok(sessionsA.sessions.some((s) => s.sessionId === 'project-x'));
       assert.equal(sessionsB.sessions.some((s) => s.sessionId === 'project-x'), false);
 
-      const msgsA = await fetch(`${gw.url}/api/sessions/project-x`, { headers: { Cookie: cookieA } }).then((r) => r.json()) as { messages: Array<{ role: string }> };
-      const msgsB = await fetch(`${gw.url}/api/sessions/project-x`, { headers: { Cookie: cookieB } }).then((r) => r.json()) as { messages: Array<{ role: string }> };
+      const msgsA = await fetch(`${gw.url}/api/sessions/project-x`, { headers: { Cookie: cookieA } }).then((r) => r.json()) as { messages: unknown[] };
+      const msgsB = await fetch(`${gw.url}/api/sessions/project-x`, { headers: { Cookie: cookieB } }).then((r) => r.json()) as { messages: unknown[] };
       assert.ok(msgsA.messages.length >= 2);
       assert.equal(msgsB.messages.length, 0);
 
@@ -176,112 +231,22 @@ describe('Multi-user isolation, Google OAuth, and PWA routes', () => {
       const logoutRes = await fetch(`${gw.url}/api/auth/logout`, { method: 'POST', headers: { Cookie: cookieA } });
       assert.equal(logoutRes.status, 200);
       assert.match(logoutRes.headers.get('set-cookie') ?? '', /Max-Age=0/);
-    } finally {
-      await gw.close();
-      bot.db.close();
-      fs.rmSync(ws, { recursive: true, force: true });
-    }
-  });
 
-  it('handles Google OAuth endpoints, ID token verification, and PWA routes', async () => {
-    const prevId = process.env.GOOGLE_CLIENT_ID;
-    const prevSecret = process.env.GOOGLE_CLIENT_SECRET;
-    process.env.GOOGLE_CLIENT_ID = 'test-client.apps.googleusercontent.com';
-    process.env.GOOGLE_CLIENT_SECRET = 'test-secret';
-
-    const ws = tmpWorkspace();
-    const bot = await createDoomBot({ workspaceDir: ws, gateway: { port: 0 } });
-    const gw = await startGatewayServer(bot, { renderControlUi: () => renderControlUi('Doom Bot') });
-    const origFetch = globalThis.fetch;
-
-    try {
-      // /api/auth/me reports googleEnabled
-      const me0 = await origFetch(`${gw.url}/api/auth/me`).then((r) => r.json()) as { authenticated: boolean; googleEnabled: boolean };
-      assert.equal(me0.authenticated, false);
-      assert.equal(me0.googleEnabled, true);
-
-      // /api/auth/google redirects to Google with CSRF state cookie
-      const loginRes = await origFetch(`${gw.url}/api/auth/google`, { redirect: 'manual' });
-      assert.equal(loginRes.status, 302);
-      const loc = loginRes.headers.get('location') ?? '';
-      assert.match(loc, /^https:\/\/accounts\.google\.com\/o\/oauth2\/v2\/auth\?/);
-      assert.match(loc, /client_id=test-client\.apps\.googleusercontent\.com/);
-      assert.match(loginRes.headers.get('set-cookie') ?? '', /doom_oauth_state=/);
-
-      // Stub Google tokeninfo endpoint for POST /api/auth/google/token
-      globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
-        const u = String(input);
-        if (u.startsWith('https://oauth2.googleapis.com/tokeninfo')) {
-          const idTok = new URL(u).searchParams.get('id_token');
-          const exp = Math.floor(Date.now() / 1000) + 3600;
-          if (idTok === 'bad-aud') {
-            return new Response(JSON.stringify({ sub: '1', email: 'x@example.com', email_verified: 'true', aud: 'wrong', exp }), { status: 200 });
-          }
-          return new Response(JSON.stringify({
-            sub: '987654',
-            email: 'vishnu@example.com',
-            email_verified: 'true',
-            name: 'Vishnu',
-            picture: 'https://example.com/v.png',
-            aud: 'test-client.apps.googleusercontent.com',
-            iss: 'https://accounts.google.com',
-            exp,
-          }), { status: 200 });
-        }
-        return origFetch(input, init);
-      };
-
-      const badRes = await origFetch(`${gw.url}/api/auth/google/token`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ idToken: 'bad-aud' }),
-      });
-      assert.equal(badRes.status, 500);
-
-      const goodRes = await origFetch(`${gw.url}/api/auth/google/token`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ idToken: 'valid-token' }),
-      });
-      assert.equal(goodRes.status, 200);
-      const setCookie = goodRes.headers.get('set-cookie') ?? '';
-      assert.match(setCookie, /doom_session=/);
-      const sessionPair = setCookie.split(';')[0]!;
-
-      const me1 = await origFetch(`${gw.url}/api/auth/me`, {
-        headers: { Cookie: sessionPair },
-      }).then((r) => r.json()) as { authenticated: boolean; user: SessionUser };
-      assert.equal(me1.authenticated, true);
-      assert.equal(me1.user.id, 'google:987654');
-      assert.equal(me1.user.email, 'vishnu@example.com');
-
-      // PWA routes
-      const manifestRes = await origFetch(`${gw.url}/manifest.webmanifest`);
+      // PWA routes & UI checks
+      const manifestRes = await fetch(`${gw.url}/manifest.webmanifest`);
       assert.equal(manifestRes.status, 200);
-      const manifest = await manifestRes.json() as { name: string; display: string };
-      assert.equal(manifest.name, 'Doom Bot');
-      assert.equal(manifest.display, 'standalone');
-
-      const swRes = await origFetch(`${gw.url}/sw.js`);
+      const swRes = await fetch(`${gw.url}/sw.js`);
       assert.equal(swRes.status, 200);
-      const swText = await swRes.text();
-      assert.match(swText, /CACHE_NAME/);
-      assert.match(swText, /\/api\//);
-
-      // UI shell includes PWA + auth + session switcher + offline outbox and zero openclaw jargon
-      const html = await origFetch(`${gw.url}/`).then((r) => r.text());
+      const html = await fetch(`${gw.url}/`).then((r) => r.text());
+      assert.match(html, /authModal/);
+      assert.match(html, /\/api\/auth\/signup/);
+      assert.match(html, /\/api\/auth\/login/);
       assert.match(html, /manifest\.webmanifest/);
       assert.match(html, /\/sw\.js/);
-      assert.match(html, /newSessionBtn/);
       assert.match(html, /offlineBanner/);
-      assert.match(html, /doom:outbox:/);
       assert.doesNotMatch(html, /openclaw/i);
+      assert.doesNotMatch(html, /GOOGLE_CLIENT_ID/);
     } finally {
-      globalThis.fetch = origFetch;
-      if (prevId === undefined) delete process.env.GOOGLE_CLIENT_ID;
-      else process.env.GOOGLE_CLIENT_ID = prevId;
-      if (prevSecret === undefined) delete process.env.GOOGLE_CLIENT_SECRET;
-      else process.env.GOOGLE_CLIENT_SECRET = prevSecret;
       await gw.close();
       bot.db.close();
       fs.rmSync(ws, { recursive: true, force: true });

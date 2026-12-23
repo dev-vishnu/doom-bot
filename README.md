@@ -36,24 +36,21 @@ node dist/cli/main.js serve
 ## Deploy to Vercel
 
 1. Import **`dev-vishnu/doom-bot`** at [vercel.com/new](https://vercel.com/new).
-2. Add environment variables:
-   - `DOOM_ENCRYPTION_KEY` — generate with `openssl rand -hex 32` (for AES-256-GCM vault stability & signed session cookies across cold starts).
-   - `GOOGLE_CLIENT_ID` & `GOOGLE_CLIENT_SECRET` — optional, enables Google sign-in and per-user isolated keys, memories, persona docs, and sessions.
-   - `GOOGLE_REDIRECT_URI` — optional override (defaults to `https://<host>/api/auth/google/callback`).
+2. Add environment variable:
+   - `DOOM_ENCRYPTION_KEY` — generate with `openssl rand -hex 32` (keeps AES-256-GCM encrypted API keys & 30-day signed session cookies valid across cold starts).
    - Optional: `DOOM_GATEWAY_TOKEN` to lock `/api/*` behind Bearer auth.
-3. In Google Cloud Console → **Credentials → OAuth 2.0 Client ID**, add Authorized redirect URI:
-   - `https://<your-domain>/api/auth/google/callback` (and `http://127.0.0.1:4242/api/auth/google/callback` for local dev).
-4. Click **Deploy** — Vercel will automatically redeploy on every merge to `main` and preview every PR.
+3. Click **Deploy** — Vercel will automatically redeploy on every merge to `main` and preview every PR.
 
 `vercel.json` routes all requests through [`api/index.ts`](api/index.ts), which reuses the exact same `createGatewayHandler` + `renderControlUi` as the standalone server.
 
-### Multi-User, Multi-Session & Offline Support
+### Accounts, Multi-Session & Offline Support
 
-- **Per-User Encryption**: Each signed-in Google account gets a cryptographically derived AES-256-GCM key (`HMAC-SHA256(masterKey, userId)`) isolating API keys, encrypted `X-Doom-Key-Envelope` tokens, SQLite FTS5 memories, persona docs, and chat sessions.
+- **Built-in Email/Password Auth**: Zero external OAuth setup required — passwords are hashed with Node.js `crypto.scrypt` + per-user random salt and verified with `timingSafeEqual`. Sessions persist for **30 days** via signed `HttpOnly` cookies.
+- **Per-User Encryption**: Each account gets a cryptographically derived AES-256-GCM key (`HMAC-SHA256(masterKey, userId)`) isolating API keys, encrypted `X-Doom-Key-Envelope` tokens, SQLite FTS5 memories, persona docs, and chat sessions.
 - **Multi-Session Chat**: Switch between saved conversations or start a new one from the session dropdown; transcripts persist in SQLite and are cached locally per account.
 - **Offline PWA**: Serves `/manifest.webmanifest` and a network-first Service Worker (`/sw.js`, never caches `/api/*`). Prompts sent while offline queue in a per-user local outbox and auto-sync when reconnected.
 
-> **Serverless Persistence Note:** On Vercel, SQLite & Markdown files use `/tmp/doom-workspace` (ephemeral across cold starts). For durable cross-device cloud persistence of encrypted API keys, memories, and sessions, back `DoomDatabase` with a hosted database (e.g., Turso/libSQL or Vercel Postgres/Neon) — local/VPS/Docker deployments persist directly to `workspace/doom.db` and `workspace/*.md`.
+> **Serverless Persistence Note:** Vercel serverless **wipes `/tmp/doom-workspace/doom.db` on every redeployment and cold start**. Local/VPS/Docker deployments persist directly to `workspace/doom.db` and `workspace/*.md`. For durable cloud accounts/keys/sessions across Vercel redeploys, connect a hosted database (e.g., Turso/libSQL or Neon Postgres) via the Vercel Storage tab.
 
 ## CLI Commands
 

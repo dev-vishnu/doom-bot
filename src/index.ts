@@ -32,8 +32,8 @@ export { McpClient, type McpTransportConfig, type McpToolSchema } from './plugin
 export { createMcpPlugin, type McpPluginOptions } from './plugins/mcp/plugin.js';
 export { DoomDatabase, type StoredUser, type StoredKeyMetadata, type DecryptedProviderKey, type StoredSessionRecord, type HybridSearchHit } from './db/sqlite-store.js';
 export { encryptSecret, decryptSecret, deriveUserVaultKey, maskSecret, resolveVaultKey, type EncryptedPayload } from './db/crypto.js';
-export { createSessionToken, verifySessionToken, getSessionFromRequest, SESSION_COOKIE_NAME, OAUTH_STATE_COOKIE_NAME, type SessionUser } from './auth/session.js';
-export { resolveGoogleOAuthConfig, buildGoogleAuthUrl, exchangeGoogleCodeForUser, verifyGoogleIdToken, type GoogleOAuthConfig } from './auth/google.js';
+export { createSessionToken, verifySessionToken, getSessionFromRequest, SESSION_COOKIE_NAME, type SessionUser } from './auth/session.js';
+export { hashPassword, verifyPassword, normalizeEmail, isValidEmail, validatePassword, userIdFromEmail, type PasswordHashResult } from './auth/password.js';
 export { HookRegistry, type BeforeTurnContext, type AfterTurnContext, type BeforeToolContext } from './sdk/hooks.js';
 export { createWebhookChannelPlugin, computeHmacSignature, verifyHmacSignature, type WebhookChannelOptions } from './plugins/channels/webhook.js';
 export { createSlackChannelPlugin, type SlackChannelOptions } from './plugins/channels/slack.js';
