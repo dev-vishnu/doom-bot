@@ -25,9 +25,9 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "npm run build && node --test dist/**/*.test.js test/*.test.js",
+    "test": "npm run build && node --test test/*.test.ts",
     "start": "node dist/cli/main.js serve",
-    "demo:notes": "npm run build && node --experimental-strip-types examples/notes-app/index.ts",
+    "demo:notes": "npm run build && node examples/notes-app/index.ts",
     "clean": "rm -rf dist"
   },
   "dependencies": {

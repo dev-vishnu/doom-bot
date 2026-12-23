@@ -1,22 +1,22 @@
 # Doom Bot
 
-**A snappy, pluggable, OpenClaw-inspired general-purpose AI agent harness powered by the Vercel AI SDK.**
+**A snappy, pluggable, OpenClaw-inspired autonomous AI agent harness powered by Vercel AI SDK v7 and Node.js 22 native SQLite FTS5.**
 
-Doom Bot gives you the entire agent operating system for free — identity, tiered Markdown memory, hot-loaded `SKILL.md` workflows, least-privilege tool policy enforcement, streaming runtime loop, background heartbeat scheduler, and a hub-and-spoke HTTP/SSE gateway — so **any application can simply plug in and run.**
+Doom Bot gives you the entire modern agent operating system for free — autonomous sub-agent spawning & parallel fan-out, DAG goal planning with verification & retries, MCP client bridge, SQLite FTS5 hybrid memory, **AES-256-GCM encrypted API Key Vault**, lifecycle hooks, chat channel adapters (Webhook/Slack/Discord/Telegram), Markdown identity (`SOUL.md`, `AGENTS.md`, `USER.md`, `MEMORY.md`, `SKILL.md`), and a live Control UI ready to deploy on **Vercel** or run locally.
 
-## Philosophy (OpenClaw Ideology)
+## Key Capabilities
 
-1. **The harness is the OS; the model is swappable intelligence.** Powered by **Vercel AI SDK v7** (`ai`), so switching between OpenAI, Anthropic, Google Gemini, OpenAI-compatible local models (Ollama/vLLM/OpenRouter), or the zero-key built-in `mock` driver is a one-line config change.
-2. **Markdown-as-Config.** Agent personality, instructions, user context, long-term memory, proactive heartbeats, and repeatable skills live in human-readable, auditable Markdown files inside your workspace:
-   - `SOUL.md` — voice, principles, and personality
-   - `AGENTS.md` — operational rules and conventions
-   - `USER.md` — local user profile and preferences
-   - `MEMORY.md` + `memory/YYYY-MM-DD.md` — curated long-term memory & daily logs with provenance
-   - `HEARTBEAT.md` — proactive standing intents run on a schedule
-   - `skills/<name>/SKILL.md` — discoverable workflow playbooks with YAML frontmatter
-3. **Least-privilege security by default.** Every tool declares a capability scope (`read`, `write`, `exec`, `network`, `external`). The Policy Engine checks allowlists/denylists, workspace path containment, and optional approval hooks before a tool ever runs.
-4. **Zero-friction plugin architecture.** Apps plug in through a tiny typed SDK (`definePlugin`, `defineTool`, `defineChannel`, `defineRoute`) — adding custom tools, skills, chat channels, HTTP endpoints, and background jobs without touching harness internals.
-5. **Snappy and inspectable.** Native Node.js 22 ESM, zero framework bloat, mtime-cached Markdown loading, non-blocking typed event bus, streaming SSE token output, and real-time trace inspection via the embedded Control UI.
+- **Autonomous Sub-Agent Spawning (`SubAgentManager`)**: Synchronous delegation (`subagent_spawn`), parallel divide-and-conquer (`subagent_fanout`), async background workers (`subagent_background`), status/list/kill controls, strict **max-depth guard**, concurrency caps, and **policy narrowing** (children can never escalate privileges).
+- **Autonomous Goal Loop & Task DAG (`AutonomousRunner` + `TaskStore`)**: Persistent `tasks.json` DAG, wave-based parallel execution, verification checks, feedback-injected retries, and automatic summary persistence into long-term `MEMORY.md`.
+- **MCP Client Bridge (`createMcpPlugin`)**: Zero-dependency JSON-RPC 2.0 client supporting both **HTTP** and local **stdio** MCP servers, mounting external tools under least-privilege `PolicyEngine` control.
+- **Modern Hybrid DB (`DoomDatabase` via `node:sqlite`)**:
+  - **SQLite FTS5 (BM25)** full-text search + optional **vector cosine similarity** fused with **Reciprocal Rank Fusion (RRF)**, synced alongside human-readable Markdown memory files.
+  - **Encrypted API Key Vault**: AES-256-GCM authenticated encryption with random 96-bit IVs and masked display hints (`sk-a…9x4z`). Plaintext keys are never written to SQLite or returned by HTTP APIs.
+  - **Personality Doc Snapshots**: `SOUL.md`, `AGENTS.md`, `USER.md`, and `HEARTBEAT.md` stay hot-reloaded in Markdown and synced to SQLite.
+- **Lifecycle Hooks (`HookRegistry`)**: Interceptable `beforeTurn`, `afterTurn`, and `beforeToolCall` middleware for prompt rewriting, secret redaction, custom guardrails, and auditing.
+- **Channel Adapters**: Zero-dependency plugins for HMAC-SHA256 signed **Webhooks**, **Slack**, **Discord**, and **Telegram**.
+- **Vercel AI SDK v7 (`ai`)**: Instant SSE token streaming across OpenAI, Anthropic, Google Gemini, OpenAI-compatible local models (Ollama/vLLM/OpenRouter), injected models, or the zero-key offline `mock` driver.
+- **Zero-CDN Embedded Control UI**: Streaming console, **API Vault**, **Sub-Agents**, **Goals**, **Memory**, **Soul/MD** hot-editor, **Traces**, and **Plugins** inspector.
 
 ## Quick Start
 
@@ -24,13 +24,59 @@ Doom Bot gives you the entire agent operating system for free — identity, tier
 npm install
 npm run build
 npm test
+
+# Seed workspace & inspect diagnostics
+node dist/cli/main.js init
+node dist/cli/main.js doctor
+
+# Launch Gateway + Control UI (with API Key Vault) at http://127.0.0.1:4242
+node dist/cli/main.js serve
 ```
+
+## Deploy to Vercel
+
+1. Import **`dev-vishnu/doom-bot`** at [vercel.com/new](https://vercel.com/new).
+2. Add environment variable:
+   - `DOOM_ENCRYPTION_KEY` — generate with `openssl rand -hex 32` (for AES-256-GCM vault stability across cold starts).
+   - Optional: `DOOM_GATEWAY_TOKEN` to lock `/api/*` behind Bearer auth.
+3. Click **Deploy** — Vercel will automatically redeploy on every merge to `main` and preview every PR.
+
+`vercel.json` routes all requests through [`api/index.ts`](api/index.ts), which reuses the exact same `createGatewayHandler` + `renderControlUi` as the standalone server.
+
+> **Serverless Persistence Note:** On Vercel, SQLite & Markdown files use `/tmp/doom-workspace` (ephemeral across cold starts). For durable multi-region cloud persistence of encrypted API keys and memories, back `DoomDatabase` with a hosted database (e.g., Turso/libSQL or Vercel Postgres/Neon) — local/VPS/Docker deployments persist directly to `workspace/doom.db` and `workspace/*.md`.
+
+## CLI Commands
+
+| Command | Description |
+| --- | --- |
+| `doom-bot init` | Seed `SOUL.md`, `AGENTS.md`, `USER.md`, `MEMORY.md`, `HEARTBEAT.md`, `skills/` |
+| `doom-bot doctor` | Inspect workspace, provider, tools, skills, memory, and security warnings |
+| `doom-bot run "<prompt>"` | Stream a single turn to stdout |
+| `doom-bot chat` | Interactive streaming terminal chat |
+| `doom-bot serve [--port 4242] [--heartbeat]` | Launch HTTP/SSE Gateway + embedded Control UI |
+| `doom-bot goal "<objective>"` | Execute an autonomous goal loop with verification & retries |
+| `doom-bot tasks` | List persistent task DAG items |
+| `doom-bot keys` | List masked API keys stored in the AES-256-GCM vault |
+| `doom-bot tools` / `skills` / `memory [q]` | Inspect registries and search SQLite FTS5 memory |
 
 ## Branching Workflow
 
-- `main` — stable release snapshots
-- `development` — active integration branch (all `feature/*` branches merge here)
-- `feature/*` — isolated feature branches merged into `development` via `--no-ff`
+```
+main ── (init commit)
+ └── development ── integration branch (PR → main)
+      ├── feature/core-kernel
+      ├── feature/workspace-memory-skills
+      ├── feature/policy-and-tools
+      ├── feature/aisdk-runtime
+      ├── feature/plugin-sdk-and-gateway
+      ├── feature/cli-ui-and-example-app
+      ├── feature/subagents-and-orchestration
+      ├── feature/autonomous-planner-and-goals
+      ├── feature/mcp-bridge
+      ├── feature/sqlite-db-and-secret-vault
+      ├── feature/hooks-and-channels
+      └── feature/vault-ui-and-vercel
+```
 
 ## License
 
