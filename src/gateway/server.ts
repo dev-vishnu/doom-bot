@@ -1,7 +1,11 @@
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { generateText } from 'ai';
 import type { ProviderKind } from '../core/types.js';
+import { decryptSecret, resolveVaultKey } from '../db/crypto.js';
 import type { DoomBot } from '../harness.js';
+import { resolveLanguageModel } from '../providers/resolver.js';
+import { formatProviderError } from '../runtime/agent.js';
 
 const EDITABLE_WORKSPACE_FILES = new Set([
   'SOUL.md',
@@ -39,11 +43,65 @@ export function createGatewayHandler(
     res.writeHead(status, {
       'Content-Type': 'application/json; charset=utf-8',
       'Access-Control-Allow-Origin': corsOrigin,
-      'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Doom-Key-Envelope',
       'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
       'Cache-Control': 'no-store',
     });
     res.end(body);
+  };
+
+  /**
+   * On stateless serverless hosts (e.g. Vercel multi-instance /tmp), restores an
+   * active AES-256-GCM encrypted key envelope sent by the client if this cold
+   * instance doesn't have the key in its local SQLite DB yet.
+   * Plaintext is NEVER sent over the wire or stored in browser storage.
+   */
+  const restoreEnvelopeIfNeeded = (req: http.IncomingMessage): void => {
+    if (bot.db.getActiveApiKey()) return;
+    const raw = req.headers['x-doom-key-envelope'];
+    const headerVal = Array.isArray(raw) ? raw[0] : raw;
+    if (!headerVal) return;
+    try {
+      const env = JSON.parse(Buffer.from(headerVal, 'base64').toString('utf8')) as {
+        provider: ProviderKind;
+        model: string;
+        baseURL?: string;
+        ciphertext: string;
+        iv: string;
+        authTag: string;
+      };
+      const key = resolveVaultKey(bot.config.workspaceDir);
+      const apiKey = decryptSecret(
+        { ciphertext: env.ciphertext, iv: env.iv, authTag: env.authTag },
+        key,
+      );
+      bot.db.saveApiKey({
+        provider: env.provider,
+        model: env.model,
+        baseURL: env.baseURL,
+        apiKey,
+        activate: true,
+      });
+      bot.reloadModel();
+    } catch {
+      // Ignore invalid or mismatched-key envelope gracefully.
+    }
+  };
+
+  const makeEnvelope = (id: string): string | undefined => {
+    const raw = bot.db.getRawKeyRow(id);
+    if (!raw) return undefined;
+    return Buffer.from(
+      JSON.stringify({
+        provider: String(raw.provider),
+        model: String(raw.model),
+        baseURL: raw.base_url ? String(raw.base_url) : undefined,
+        ciphertext: String(raw.ciphertext),
+        iv: String(raw.iv),
+        authTag: String(raw.auth_tag),
+      }),
+      'utf8',
+    ).toString('base64');
   };
 
   const readJsonBody = async (req: http.IncomingMessage): Promise<unknown> => {
@@ -75,7 +133,7 @@ export function createGatewayHandler(
     if (method === 'OPTIONS') {
       res.writeHead(204, {
         'Access-Control-Allow-Origin': corsOrigin,
-        'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+        'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Doom-Key-Envelope',
         'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
       });
       res.end();
@@ -125,6 +183,7 @@ export function createGatewayHandler(
 
       // Standard non-streaming chat
       if (method === 'POST' && pathname === '/api/chat') {
+        restoreEnvelopeIfNeeded(req);
         const body = (await readJsonBody(req)) as { prompt?: string; sessionId?: string };
         if (!body.prompt || typeof body.prompt !== 'string') {
           sendJson(res, 400, { error: 'Missing required string field: prompt' });
@@ -137,6 +196,7 @@ export function createGatewayHandler(
 
       // Instant SSE streaming chat
       if (method === 'POST' && pathname === '/api/chat/stream') {
+        restoreEnvelopeIfNeeded(req);
         const body = (await readJsonBody(req)) as { prompt?: string; sessionId?: string };
         if (!body.prompt || typeof body.prompt !== 'string') {
           sendJson(res, 400, { error: 'Missing required string field: prompt' });
@@ -167,7 +227,7 @@ export function createGatewayHandler(
           });
           sendEvent('done', reply);
         } catch (err) {
-          sendEvent('error', { error: (err as Error).message });
+          sendEvent('error', { error: formatProviderError(err) });
         } finally {
           res.end();
         }
@@ -177,6 +237,73 @@ export function createGatewayHandler(
       // ── Encrypted API Key Vault (AES-256-GCM in SQLite) ─────────────────
       if (method === 'GET' && pathname === '/api/keys') {
         sendJson(res, 200, { keys: bot.db.listApiKeys(), active: bot.getActiveProviderInfo() });
+        return;
+      }
+      if (method === 'POST' && pathname === '/api/keys/models') {
+        const body = (await readJsonBody(req)) as {
+          id?: string;
+          provider?: ProviderKind;
+          apiKey?: string;
+          baseURL?: string;
+        };
+        const stored = body.id ? bot.db.getDecryptedApiKey(body.id) : undefined;
+        const provider = stored?.provider ?? body.provider;
+        const apiKey = stored?.apiKey ?? body.apiKey;
+        const baseURL = stored?.baseURL ?? body.baseURL;
+
+        if (!provider || !apiKey) {
+          sendJson(res, 400, { error: 'Provide either a saved key id or provider + apiKey' });
+          return;
+        }
+
+        const models = await fetchProviderModels(provider, apiKey, baseURL);
+        sendJson(res, 200, { ok: true, provider, models });
+        return;
+      }
+      if (method === 'POST' && pathname === '/api/keys/test') {
+        restoreEnvelopeIfNeeded(req);
+        const body = (await readJsonBody(req)) as {
+          id?: string;
+          provider?: ProviderKind;
+          apiKey?: string;
+          model?: string;
+          baseURL?: string;
+        };
+        const stored = body.id ? bot.db.getDecryptedApiKey(body.id) : bot.db.getActiveApiKey();
+        const provider = body.provider ?? stored?.provider;
+        const apiKey = body.apiKey ?? stored?.apiKey;
+        const model = body.model ?? stored?.model;
+        const baseURL = body.baseURL ?? stored?.baseURL;
+
+        if (!provider || !apiKey || !model) {
+          sendJson(res, 400, { ok: false, error: 'Missing provider, model, or apiKey to test' });
+          return;
+        }
+
+        const startedAt = performance.now();
+        try {
+          const lm = resolveLanguageModel({ provider, model, apiKey, baseURL });
+          const resTest = await generateText({
+            model: lm,
+            prompt: 'Reply with exactly: OK',
+            maxOutputTokens: 16,
+          });
+          sendJson(res, 200, {
+            ok: true,
+            provider,
+            model,
+            latencyMs: Math.round(performance.now() - startedAt),
+            reply: resTest.text.trim(),
+          });
+        } catch (err) {
+          sendJson(res, 200, {
+            ok: false,
+            provider,
+            model,
+            latencyMs: Math.round(performance.now() - startedAt),
+            error: formatProviderError(err),
+          });
+        }
         return;
       }
       if (method === 'POST' && pathname === '/api/keys') {
@@ -206,7 +333,11 @@ export function createGatewayHandler(
           activate: body.activate !== false,
         });
         bot.reloadModel();
-        sendJson(res, 201, { key: stored, active: bot.getActiveProviderInfo() });
+        sendJson(res, 201, {
+          key: stored,
+          active: bot.getActiveProviderInfo(),
+          envelope: makeEnvelope(stored.id),
+        });
         return;
       }
       const activateMatch = pathname.match(/^\/api\/keys\/([^/]+)\/activate$/);
@@ -218,7 +349,7 @@ export function createGatewayHandler(
           return;
         }
         bot.reloadModel();
-        sendJson(res, 200, { ok: true, active: bot.getActiveProviderInfo() });
+        sendJson(res, 200, { ok: true, active: bot.getActiveProviderInfo(), envelope: makeEnvelope(id) });
         return;
       }
       if (method === 'DELETE' && pathname.startsWith('/api/keys/')) {
@@ -462,3 +593,49 @@ export async function startGatewayServer(
       }),
   };
 }
+
+async function fetchProviderModels(
+  provider: ProviderKind,
+  apiKey: string,
+  baseURL?: string,
+): Promise<string[]> {
+  if (provider === 'google') {
+    const endpoint = `${(baseURL ?? 'https://generativelanguage.googleapis.com/v1beta').replace(/\/$/, '')}/models?pageSize=100`;
+    const res = await fetch(endpoint, { headers: { 'x-goog-api-key': apiKey } });
+    if (!res.ok) {
+      const text = await res.text();
+      throw new Error(`[HTTP ${res.status}] ${text.slice(0, 300)}`);
+    }
+    const json = (await res.json()) as {
+      models?: Array<{ name?: string; supportedGenerationMethods?: string[] }>;
+    };
+    return (json.models ?? [])
+      .filter((m) => (m.supportedGenerationMethods ?? []).includes('generateContent'))
+      .map((m) => String(m.name ?? '').replace(/^models\//, ''))
+      .filter(Boolean)
+      .sort();
+  }
+
+  if (provider === 'openai' || provider === 'openai-compatible') {
+    const root = (baseURL ?? 'https://api.openai.com/v1').replace(/\/$/, '');
+    const res = await fetch(`${root}/models`, {
+      headers: { Authorization: `Bearer ${apiKey}` },
+    });
+    if (!res.ok) {
+      const text = await res.text();
+      throw new Error(`[HTTP ${res.status}] ${text.slice(0, 300)}`);
+    }
+    const json = (await res.json()) as { data?: Array<{ id?: string }> };
+    return (json.data ?? [])
+      .map((m) => String(m.id ?? ''))
+      .filter(Boolean)
+      .sort();
+  }
+
+  if (provider === 'anthropic') {
+    return ['claude-sonnet-4-0', 'claude-opus-4-1', 'claude-haiku-3-5'];
+  }
+
+  return ['mock-fast'];
+}
+

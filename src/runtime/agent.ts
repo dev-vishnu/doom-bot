@@ -106,10 +106,19 @@ export class DoomAgent {
       });
 
       let fullText = '';
-      for await (const delta of result.textStream) {
-        fullText += delta;
-        options.onDelta?.(delta);
-        this.eventBus.emit('turn.delta', { sessionId, delta });
+      let streamError: unknown;
+      for await (const part of result.fullStream) {
+        if (part.type === 'text-delta') {
+          fullText += part.text;
+          options.onDelta?.(part.text);
+          this.eventBus.emit('turn.delta', { sessionId, delta: part.text });
+        } else if (part.type === 'error') {
+          streamError = part.error;
+        }
+      }
+
+      if (streamError) {
+        throw new Error(formatProviderError(streamError));
       }
 
       const [responseMessages, steps, finishReason, rawUsage] = await Promise.all([
@@ -168,9 +177,36 @@ export class DoomAgent {
       this.eventBus.emit('turn.end', output);
       return output;
     } catch (err) {
-      const error = err instanceof Error ? err.message : String(err);
+      const error = formatProviderError(err);
       this.eventBus.emit('turn.error', { sessionId, error });
-      throw err;
+      throw new Error(error);
     }
   }
+}
+
+export function formatProviderError(err: unknown): string {
+  if (!err || typeof err !== 'object') return String(err);
+  const rec = err as {
+    message?: string;
+    statusCode?: number;
+    responseBody?: string;
+    cause?: unknown;
+  };
+  let detail = rec.message ?? String(err);
+  if (typeof rec.responseBody === 'string' && rec.responseBody.trim()) {
+    try {
+      const parsed = JSON.parse(rec.responseBody) as { error?: { message?: string } };
+      if (parsed.error?.message) {
+        detail = parsed.error.message;
+      } else {
+        detail = rec.responseBody.slice(0, 300);
+      }
+    } catch {
+      detail = rec.responseBody.slice(0, 300);
+    }
+  }
+  if (typeof rec.statusCode === 'number') {
+    return `[HTTP ${rec.statusCode}] ${detail}`;
+  }
+  return detail;
 }

@@ -90,7 +90,7 @@ interface ActiveExecution {
  */
 export class SubAgentManager {
   private readonly config: DoomBotConfig;
-  private readonly model: LanguageModel;
+  private model: LanguageModel;
   private readonly identity: IdentityLoader;
   private readonly memory: MemoryEngine;
   private readonly skills: SkillRegistry;
@@ -124,6 +124,10 @@ export class SubAgentManager {
     this.eventBus = options.eventBus;
     this.maxDepth = options.maxDepth ?? 3;
     this.maxConcurrent = options.maxConcurrent ?? 8;
+  }
+
+  setModel(model: LanguageModel): void {
+    this.model = model;
   }
 
   /**
