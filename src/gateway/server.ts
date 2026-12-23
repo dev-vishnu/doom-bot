@@ -3,20 +3,18 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { generateText } from 'ai';
 import {
-  buildGoogleAuthUrl,
-  createOAuthState,
-  exchangeGoogleCodeForUser,
-  resolveGoogleOAuthConfig,
-  resolveRedirectUri,
-  verifyGoogleIdToken,
-} from '../auth/google.js';
+  hashPassword,
+  isValidEmail,
+  normalizeEmail,
+  userIdFromEmail,
+  validatePassword,
+  verifyPassword,
+} from '../auth/password.js';
 import {
   buildCookie,
   createSessionToken,
   getSessionFromRequest,
   isHttpsRequest,
-  OAUTH_STATE_COOKIE_NAME,
-  parseCookies,
   SESSION_COOKIE_NAME,
   type SessionUser,
 } from '../auth/session.js';
@@ -58,7 +56,6 @@ export function createGatewayHandler(
 ): GatewayRequestHandler {
   const { host, port, corsOrigin, apiToken } = bot.config.gateway;
   const masterKey = resolveVaultKey(bot.config.workspaceDir);
-  const googleAuth = resolveGoogleOAuthConfig();
 
   const sendJson = (
     res: http.ServerResponse,
@@ -204,103 +201,94 @@ export function createGatewayHandler(
         return;
       }
 
-      // ── Google OAuth 2.0 Authentication ─────────────────────────────────
+      // ── Email/Password Authentication & Persistent Sessions ─────────────
       if (method === 'GET' && pathname === '/api/auth/me') {
         const user = getUser(req);
         sendJson(res, 200, {
           authenticated: Boolean(user),
           user,
-          googleEnabled: Boolean(googleAuth),
         });
         return;
       }
 
-      if (method === 'GET' && pathname === '/api/auth/google') {
-        if (!googleAuth) {
-          sendJson(res, 501, {
-            error: 'Google login is not configured. Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET.',
-          });
+      if (method === 'POST' && pathname === '/api/auth/signup') {
+        const body = (await readJsonBody(req)) as {
+          email?: string;
+          password?: string;
+          name?: string;
+        };
+        const rawEmail = typeof body.email === 'string' ? body.email : '';
+        const email = normalizeEmail(rawEmail);
+        if (!isValidEmail(email)) {
+          sendJson(res, 400, { error: 'Please enter a valid email address.' });
           return;
         }
-        const state = createOAuthState();
-        const redirectUri = resolveRedirectUri(req, googleAuth);
-        const authUrl = buildGoogleAuthUrl({
-          clientId: googleAuth.clientId,
-          redirectUri,
-          state,
+        const pwErr = validatePassword(typeof body.password === 'string' ? body.password : '');
+        if (pwErr) {
+          sendJson(res, 400, { error: pwErr });
+          return;
+        }
+        if (bot.db.getUserByEmail(email)) {
+          sendJson(res, 409, { error: 'An account with this email already exists.' });
+          return;
+        }
+        const displayName = (typeof body.name === 'string' ? body.name.trim() : '') || email.split('@')[0] || 'User';
+        const { hash, salt } = hashPassword(body.password!);
+        const id = userIdFromEmail(email);
+        const stored = bot.db.createUser({
+          id,
+          email,
+          name: displayName.slice(0, 80),
+          passwordHash: hash,
+          passwordSalt: salt,
         });
-        res.writeHead(302, {
-          Location: authUrl,
-          'Set-Cookie': buildCookie(OAUTH_STATE_COOKIE_NAME, state, {
-            maxAge: 600,
-            secure: isHttpsRequest(req),
-          }),
-        });
-        res.end();
+        const sessionUser: SessionUser = {
+          id: stored.id,
+          email: stored.email,
+          name: stored.name,
+        };
+        const token = createSessionToken(sessionUser, masterKey);
+        sendJson(
+          res,
+          201,
+          { ok: true, user: sessionUser },
+          {
+            'Set-Cookie': buildCookie(SESSION_COOKIE_NAME, token, {
+              maxAge: 60 * 60 * 24 * 30,
+              secure: isHttpsRequest(req),
+            }),
+          },
+        );
         return;
       }
 
-      if (method === 'GET' && pathname === '/api/auth/google/callback') {
-        if (!googleAuth) {
-          res.writeHead(302, { Location: '/?auth_error=not_configured' });
-          res.end();
+      if (method === 'POST' && pathname === '/api/auth/login') {
+        const body = (await readJsonBody(req)) as {
+          email?: string;
+          password?: string;
+        };
+        const email = normalizeEmail(typeof body.email === 'string' ? body.email : '');
+        const password = typeof body.password === 'string' ? body.password : '';
+        if (!email || !password) {
+          sendJson(res, 400, { error: 'Email and password are required.' });
           return;
         }
-        const code = url.searchParams.get('code');
-        const state = url.searchParams.get('state');
-        const cookies = parseCookies(req);
-        const expectedState = cookies[OAUTH_STATE_COOKIE_NAME];
-
-        if (!code || !state || !expectedState || state !== expectedState) {
-          res.writeHead(302, { Location: '/?auth_error=invalid_state' });
-          res.end();
+        const creds = bot.db.getUserCredentialsByEmail(email);
+        if (!creds || !verifyPassword(password, creds.passwordHash, creds.passwordSalt)) {
+          sendJson(res, 401, { error: 'Invalid email or password.' });
           return;
         }
-
-        try {
-          const redirectUri = resolveRedirectUri(req, googleAuth);
-          const user = await exchangeGoogleCodeForUser({
-            code,
-            clientId: googleAuth.clientId,
-            clientSecret: googleAuth.clientSecret,
-            redirectUri,
-          });
-          bot.db.upsertUser(user);
-          const token = createSessionToken(user, masterKey);
-          const secure = isHttpsRequest(req);
-          res.writeHead(302, {
-            Location: '/',
-            'Set-Cookie': [
-              buildCookie(SESSION_COOKIE_NAME, token, { maxAge: 60 * 60 * 24 * 30, secure }),
-              buildCookie(OAUTH_STATE_COOKIE_NAME, '', { maxAge: 0, secure }),
-            ],
-          });
-          res.end();
-        } catch (err) {
-          const reason = encodeURIComponent((err as Error).message.slice(0, 120));
-          res.writeHead(302, { Location: `/?auth_error=${reason}` });
-          res.end();
-        }
-        return;
-      }
-
-      if (method === 'POST' && pathname === '/api/auth/google/token') {
-        if (!googleAuth) {
-          sendJson(res, 501, { error: 'Google login is not configured.' });
-          return;
-        }
-        const body = (await readJsonBody(req)) as { idToken?: string };
-        if (!body.idToken) {
-          sendJson(res, 400, { error: 'Missing idToken' });
-          return;
-        }
-        const user = await verifyGoogleIdToken(body.idToken, googleAuth.clientId);
-        bot.db.upsertUser(user);
-        const token = createSessionToken(user, masterKey);
+        bot.db.touchUserLogin(creds.user.id);
+        const sessionUser: SessionUser = {
+          id: creds.user.id,
+          email: creds.user.email,
+          name: creds.user.name,
+        };
+        const token = createSessionToken(sessionUser, masterKey);
         sendJson(
           res,
           200,
-          { ok: true, user },
+          { ok: true, user: sessionUser },
           {
             'Set-Cookie': buildCookie(SESSION_COOKIE_NAME, token, {
               maxAge: 60 * 60 * 24 * 30,
@@ -343,7 +331,6 @@ export function createGatewayHandler(
           name: bot.config.name,
           userId,
           authenticated: userId !== 'local',
-          googleEnabled: Boolean(googleAuth),
           provider: active.provider,
           model: active.model,
           providerSource: active.source,

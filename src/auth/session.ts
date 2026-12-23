@@ -13,7 +13,6 @@ interface SessionPayload extends SessionUser {
 }
 
 export const SESSION_COOKIE_NAME = 'doom_session';
-export const OAUTH_STATE_COOKIE_NAME = 'doom_oauth_state';
 const SESSION_TTL_SEC = 60 * 60 * 24 * 30; // 30 days
 
 function signData(data: string, secret: Buffer): string {
@@ -54,12 +53,13 @@ export function verifySessionToken(token: string | undefined, secret: Buffer): S
     const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as SessionPayload;
     if (!parsed.id || !parsed.email || typeof parsed.exp !== 'number') return null;
     if (parsed.exp < Math.floor(Date.now() / 1000)) return null;
-    return {
+    const user: SessionUser = {
       id: parsed.id,
       email: parsed.email,
       name: parsed.name || parsed.email,
-      picture: parsed.picture,
     };
+    if (parsed.picture) user.picture = parsed.picture;
+    return user;
   } catch {
     return null;
   }

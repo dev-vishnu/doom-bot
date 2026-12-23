@@ -66,7 +66,7 @@ function cosineSimilarity(a: number[], b: number[]): number {
  * Modern local-first agent database built on Node.js 22+ native `node:sqlite`.
  *
  * Multi-user isolation:
- * 1. `users`                 — Google-authenticated user profiles
+ * 1. `users`                 — Email/password user accounts (scrypt + salt)
  * 2. `api_keys`              — Per-user AES-256-GCM encrypted keys using HKDF/HMAC-derived per-user keys
  * 3. `memories` + FTS5       — Per-user BM25 full-text + optional vector hybrid memory with RRF
  * 4. `user_personality_docs` — Per-user SOUL/AGENTS/USER/HEARTBEAT docs
@@ -108,6 +108,8 @@ export class DoomDatabase {
         email TEXT NOT NULL UNIQUE,
         name TEXT NOT NULL,
         picture TEXT,
+        password_hash TEXT,
+        password_salt TEXT,
         created_at TEXT NOT NULL,
         last_login_at TEXT NOT NULL
       );
@@ -185,6 +187,8 @@ export class DoomDatabase {
     `);
 
     // Idempotent upgrades for existing pre-multi-user DB files
+    this.ensureColumn('users', 'password_hash', 'TEXT');
+    this.ensureColumn('users', 'password_salt', 'TEXT');
     this.ensureColumn('api_keys', 'user_id', "TEXT NOT NULL DEFAULT 'local'");
     this.ensureColumn('memories', 'user_id', "TEXT NOT NULL DEFAULT 'local'");
     this.db.exec(`
@@ -199,6 +203,63 @@ export class DoomDatabase {
   }
 
   // ── Users ───────────────────────────────────────────────────────────────
+
+  createUser(input: {
+    id: string;
+    email: string;
+    name: string;
+    passwordHash: string;
+    passwordSalt: string;
+  }): StoredUser {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO users (id, email, name, password_hash, password_salt, created_at, last_login_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(input.id, input.email, input.name, input.passwordHash, input.passwordSalt, now, now);
+    return this.getUser(input.id)!;
+  }
+
+  getUserByEmail(email: string): StoredUser | undefined {
+    const row = this.db.prepare('SELECT id, email, name, picture, created_at, last_login_at FROM users WHERE email = ?').get(email) as
+      | Record<string, unknown>
+      | undefined;
+    if (!row) return undefined;
+    return {
+      id: String(row.id),
+      email: String(row.email),
+      name: String(row.name),
+      picture: row.picture ? String(row.picture) : undefined,
+      createdAt: String(row.created_at),
+      lastLoginAt: String(row.last_login_at),
+    };
+  }
+
+  getUserCredentialsByEmail(email: string): {
+    user: StoredUser;
+    passwordHash: string;
+    passwordSalt: string;
+  } | undefined {
+    const row = this.db.prepare('SELECT * FROM users WHERE email = ?').get(email) as Record<string, unknown> | undefined;
+    if (!row || !row.password_hash || !row.password_salt) return undefined;
+    return {
+      user: {
+        id: String(row.id),
+        email: String(row.email),
+        name: String(row.name),
+        picture: row.picture ? String(row.picture) : undefined,
+        createdAt: String(row.created_at),
+        lastLoginAt: String(row.last_login_at),
+      },
+      passwordHash: String(row.password_hash),
+      passwordSalt: String(row.password_salt),
+    };
+  }
+
+  touchUserLogin(id: string): void {
+    this.db.prepare('UPDATE users SET last_login_at = ? WHERE id = ?').run(new Date().toISOString(), id);
+  }
 
   upsertUser(input: { id: string; email: string; name: string; picture?: string }): StoredUser {
     const now = new Date().toISOString();
@@ -218,7 +279,7 @@ export class DoomDatabase {
   }
 
   getUser(id: string): StoredUser | undefined {
-    const row = this.db.prepare('SELECT * FROM users WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+    const row = this.db.prepare('SELECT id, email, name, picture, created_at, last_login_at FROM users WHERE id = ?').get(id) as Record<string, unknown> | undefined;
     if (!row) return undefined;
     return {
       id: String(row.id),

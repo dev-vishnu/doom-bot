@@ -103,17 +103,22 @@ export function renderControlUi(botName = 'Doom Bot'): string {
       white-space: nowrap;
       max-width: 220px;
     }
-    .user-chip.clickable { cursor: pointer; padding: 4px 10px; color: var(--text-2); }
-    .user-chip.clickable:hover { border-color: var(--border-strong); color: var(--text); }
-    .user-chip.signin { padding: 4px 10px; color: var(--text); }
-    .user-chip.signin:hover { background: var(--surface-2); border-color: var(--border-strong); }
-    .user-avatar {
+    .user-chip.clickable { cursor: pointer; padding: 4px 10px; color: var(--text); }
+    .user-chip.clickable:hover { background: var(--surface-2); border-color: var(--border-strong); }
+    .user-initial {
       width: 20px;
       height: 20px;
       border-radius: 999px;
-      object-fit: cover;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 10px;
+      font-weight: 700;
+      text-transform: uppercase;
+      background: var(--surface-2);
+      color: var(--text);
+      border: 1px solid var(--border-strong);
       flex-shrink: 0;
-      border: 1px solid var(--border);
     }
     .user-name {
       overflow: hidden;
@@ -147,13 +152,64 @@ export function renderControlUi(botName = 'Doom Bot'): string {
       background: var(--warn-soft);
       color: #fde047;
     }
-    .banner-error {
-      background: var(--bad-soft);
-      color: #fca5a5;
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 60;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+      background: rgba(0, 0, 0, 0.72);
+      backdrop-filter: blur(4px);
     }
-    .banner-info {
+    .modal {
+      width: 100%;
+      max-width: 380px;
       background: var(--surface);
-      color: var(--text-2);
+      border: 1px solid var(--border-strong);
+      border-radius: 14px;
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+    }
+    .modal-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .modal-head h2 {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+    }
+    .modal-switch {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 4px;
+      padding: 3px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+    }
+    .modal-switch button {
+      background: transparent;
+      border: none;
+      color: var(--text-3);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      padding: 7px 10px;
+      border-radius: 6px;
+      cursor: pointer;
+    }
+    .modal-switch button.active {
+      background: var(--surface-2);
+      color: var(--text);
     }
     main {
       display: grid;
@@ -543,14 +599,6 @@ export function renderControlUi(botName = 'Doom Bot'): string {
         <span id="offlineText">Offline — messages will be queued and sent when you reconnect.</span>
         <button class="btn btn-ghost" id="flushQueueBtn" type="button" style="padding:2px 8px;">Sync</button>
       </div>
-      <div class="banner banner-error hidden" id="authErrorBanner">
-        <span id="authErrorText"></span>
-        <button class="btn btn-ghost" id="dismissErrorBtn" type="button" style="padding:2px 8px;">Dismiss</button>
-      </div>
-      <div class="banner banner-info hidden" id="infoBanner">
-        <span id="infoText"></span>
-        <button class="btn btn-ghost" id="dismissInfoBtn" type="button" style="padding:2px 8px;">Close</button>
-      </div>
     </div>
 
     <main>
@@ -727,6 +775,36 @@ export function renderControlUi(botName = 'Doom Bot'): string {
     </main>
   </div>
 
+  <div class="modal-backdrop hidden" id="authModal" role="dialog" aria-modal="true" aria-labelledby="authModalTitle">
+    <div class="modal">
+      <div class="modal-head">
+        <h2 id="authModalTitle">Sign in</h2>
+        <button class="btn btn-ghost" id="closeAuthModalBtn" type="button" aria-label="Close">Close</button>
+      </div>
+      <div class="modal-switch">
+        <button type="button" id="authTabLogin" class="active">Sign in</button>
+        <button type="button" id="authTabSignup">Create account</button>
+      </div>
+      <form id="authForm" style="display:flex;flex-direction:column;gap:10px;">
+        <div class="field hidden" id="authNameField">
+          <label for="authName">Name (optional)</label>
+          <input class="ctrl" id="authName" type="text" placeholder="Your name" autocomplete="name" />
+        </div>
+        <div class="field">
+          <label for="authEmail">Email</label>
+          <input class="ctrl" id="authEmail" type="email" placeholder="you@example.com" autocomplete="email" required />
+        </div>
+        <div class="field">
+          <label for="authPassword">Password</label>
+          <input class="ctrl" id="authPassword" type="password" placeholder="At least 8 characters" autocomplete="current-password" minlength="8" required />
+        </div>
+        <div id="authStatus" class="msg-line"></div>
+        <button class="btn btn-primary" id="authSubmitBtn" type="submit" style="min-height:38px;">Sign in</button>
+      </form>
+      <p class="hint" style="text-align:center;">Your session stays signed in for 30 days. API keys are encrypted per account.</p>
+    </div>
+  </div>
+
   <script>
     const messagesEl = document.getElementById('messages');
     const messagesScroll = document.getElementById('messagesScroll');
@@ -741,14 +819,21 @@ export function renderControlUi(botName = 'Doom Bot'): string {
     const offlineBanner = document.getElementById('offlineBanner');
     const offlineText = document.getElementById('offlineText');
     const flushQueueBtn = document.getElementById('flushQueueBtn');
-    const authErrorBanner = document.getElementById('authErrorBanner');
-    const authErrorText = document.getElementById('authErrorText');
-    const infoBanner = document.getElementById('infoBanner');
-    const infoText = document.getElementById('infoText');
+    const authModal = document.getElementById('authModal');
+    const authForm = document.getElementById('authForm');
+    const authModalTitle = document.getElementById('authModalTitle');
+    const authTabLogin = document.getElementById('authTabLogin');
+    const authTabSignup = document.getElementById('authTabSignup');
+    const authNameField = document.getElementById('authNameField');
+    const authName = document.getElementById('authName');
+    const authEmail = document.getElementById('authEmail');
+    const authPassword = document.getElementById('authPassword');
+    const authStatus = document.getElementById('authStatus');
+    const authSubmitBtn = document.getElementById('authSubmitBtn');
 
     let currentUser = null;
     let currentUserId = 'local';
-    let googleEnabled = false;
+    let authMode = 'login';
     let isFlushingQueue = false;
     let sessionsCache = [];
 
@@ -796,24 +881,64 @@ export function renderControlUi(botName = 'Doom Bot'): string {
       el.className = 'msg-line' + (kind ? ' msg-' + kind : '');
     }
 
-    function showInfo(text) {
-      infoText.textContent = text;
-      infoBanner.classList.remove('hidden');
+    function setAuthMode(mode) {
+      authMode = mode;
+      const isSignup = mode === 'signup';
+      authTabLogin.classList.toggle('active', !isSignup);
+      authTabSignup.classList.toggle('active', isSignup);
+      authNameField.classList.toggle('hidden', !isSignup);
+      authModalTitle.textContent = isSignup ? 'Create account' : 'Sign in';
+      authSubmitBtn.textContent = isSignup ? 'Create account' : 'Sign in';
+      authPassword.autocomplete = isSignup ? 'new-password' : 'current-password';
+      setMsg(authStatus, '');
     }
-    document.getElementById('dismissInfoBtn').addEventListener('click', () => infoBanner.classList.add('hidden'));
-    document.getElementById('dismissErrorBtn').addEventListener('click', () => authErrorBanner.classList.add('hidden'));
+    function openAuthModal(mode = 'login') {
+      setAuthMode(mode);
+      authModal.classList.remove('hidden');
+      setTimeout(() => authEmail.focus(), 20);
+    }
+    function closeAuthModal() {
+      authModal.classList.add('hidden');
+      setMsg(authStatus, '');
+    }
+    authTabLogin.addEventListener('click', () => setAuthMode('login'));
+    authTabSignup.addEventListener('click', () => setAuthMode('signup'));
+    document.getElementById('closeAuthModalBtn').addEventListener('click', closeAuthModal);
+    authModal.addEventListener('click', (e) => { if (e.target === authModal) closeAuthModal(); });
 
-    function checkAuthErrorParam() {
-      const params = new URLSearchParams(window.location.search);
-      const err = params.get('auth_error');
-      if (err) {
-        authErrorText.textContent = 'Sign-in failed: ' + err;
-        authErrorBanner.classList.remove('hidden');
-        params.delete('auth_error');
-        const next = window.location.pathname + (params.toString() ? '?' + params.toString() : '');
-        window.history.replaceState({}, '', next);
+    authForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      authSubmitBtn.disabled = true;
+      setMsg(authStatus, authMode === 'signup' ? 'Creating account…' : 'Signing in…');
+      try {
+        const endpoint = authMode === 'signup' ? '/api/auth/signup' : '/api/auth/login';
+        const payload = {
+          email: authEmail.value.trim(),
+          password: authPassword.value,
+        };
+        if (authMode === 'signup' && authName.value.trim()) {
+          payload.name = authName.value.trim();
+        }
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          setMsg(authStatus, data.error || 'Authentication failed.', 'bad');
+          return;
+        }
+        currentUser = data.user;
+        currentUserId = data.user.id;
+        lsSet('doom:last_user', { user: currentUser });
+        window.location.reload();
+      } catch (err) {
+        setMsg(authStatus, (err && err.message) || 'Network error.', 'bad');
+      } finally {
+        authSubmitBtn.disabled = false;
       }
-    }
+    });
 
     function getOutbox() {
       return lsGet(outboxKey(), []);
@@ -846,14 +971,9 @@ export function renderControlUi(botName = 'Doom Bot'): string {
       if (currentUser) {
         const chip = document.createElement('span');
         chip.className = 'user-chip';
-        if (currentUser.picture) {
-          const img = document.createElement('img');
-          img.className = 'user-avatar';
-          img.src = currentUser.picture;
-          img.alt = '';
-          img.referrerPolicy = 'no-referrer';
-          chip.appendChild(img);
-        }
+        const initial = document.createElement('span');
+        initial.className = 'user-initial';
+        initial.textContent = (currentUser.name || currentUser.email || 'U').trim().charAt(0) || 'U';
         const nameEl = document.createElement('span');
         nameEl.className = 'user-name';
         const display = (currentUser.name || currentUser.email || 'Account').split(' ')[0];
@@ -867,25 +987,19 @@ export function renderControlUi(botName = 'Doom Bot'): string {
           const prevUid = currentUserId;
           try { await fetch('/api/auth/logout', { method: 'POST' }); } catch {}
           lsDel(envelopeKey(prevUid));
+          lsDel('doom:last_user');
           currentUser = null;
           currentUserId = 'local';
           window.location.reload();
         };
-        chip.append(nameEl, out);
+        chip.append(initial, nameEl, out);
         userSlot.appendChild(chip);
-      } else if (googleEnabled) {
-        const a = document.createElement('a');
-        a.className = 'user-chip signin';
-        a.href = '/api/auth/google';
-        a.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" aria-hidden="true"><path fill="#EA4335" d="M12 10.2v3.9h5.5c-.2 1.3-1.5 3.9-5.5 3.9-3.3 0-6-2.7-6-6s2.7-6 6-6c1.9 0 3.1.8 3.9 1.5l2.6-2.5C16.8 3.4 14.6 2.5 12 2.5 6.8 2.5 2.5 6.8 2.5 12s4.3 9.5 9.5 9.5c5.5 0 9.1-3.8 9.1-9.2 0-.6-.1-1.1-.1-1.6H12z"/></svg><span>Sign in</span>';
-        userSlot.appendChild(a);
       } else {
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'user-chip clickable';
-        btn.textContent = 'Local';
-        btn.title = 'Configure Google login';
-        btn.onclick = () => showInfo('Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET on the server to enable Google sign-in.');
+        btn.textContent = 'Sign in';
+        btn.onclick = () => openAuthModal('login');
         userSlot.appendChild(btn);
       }
     }
@@ -893,16 +1007,14 @@ export function renderControlUi(botName = 'Doom Bot'): string {
     async function loadAuth() {
       try {
         const me = await fetch('/api/auth/me').then((r) => r.json());
-        googleEnabled = Boolean(me.googleEnabled);
         currentUser = me.authenticated && me.user ? me.user : null;
         currentUserId = currentUser ? currentUser.id : 'local';
-        lsSet('doom:last_user', { user: currentUser, googleEnabled });
+        lsSet('doom:last_user', { user: currentUser });
       } catch {
         const cached = lsGet('doom:last_user', null);
         if (cached) {
           currentUser = cached.user || null;
           currentUserId = currentUser ? currentUser.id : 'local';
-          googleEnabled = Boolean(cached.googleEnabled);
         }
       }
       renderUserChip();
@@ -1584,14 +1696,18 @@ export function renderControlUi(botName = 'Doom Bot'): string {
     document.getElementById('openDrawerBtn').addEventListener('click', () => setDrawer(true));
     document.getElementById('closeDrawerBtn').addEventListener('click', () => setDrawer(false));
     drawerBackdrop.addEventListener('click', () => setDrawer(false));
-    document.addEventListener('keydown', (e) => { if (e.key === 'Escape') setDrawer(false); });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        setDrawer(false);
+        closeAuthModal();
+      }
+    });
 
     if ('serviceWorker' in navigator) {
       navigator.serviceWorker.register('/sw.js').catch(() => {});
     }
 
     (async () => {
-      checkAuthErrorParam();
       await loadAuth();
       await Promise.all([refreshHealth(), loadKeys(), loadSessions()]);
       await loadSessionMessages(sessionEl.value || 'main');
