@@ -11,7 +11,7 @@ import { startGatewayServer, type GatewayOptions, type RunningGateway } from './
 import { PolicyEngine } from './policy/engine.js';
 import { resolveLanguageModel } from './providers/resolver.js';
 import { DoomAgent, type RunOptions } from './runtime/agent.js';
-import { ContextAssembler } from './runtime/context-assembler.js';
+import { ContextAssembler, hashPrefix } from './runtime/context-assembler.js';
 import { SessionStore } from './runtime/session-store.js';
 import { SubAgentManager } from './runtime/subagent-manager.js';
 import { TaskStore } from './runtime/task-store.js';
@@ -97,10 +97,15 @@ export function createDoomBot(options: CreateDoomBotOptions = {}): DoomBot {
   const db = new DoomDatabase({ workspaceDir: config.workspaceDir });
   const identity = new IdentityLoader(config.workspaceDir);
   const memory = new MemoryEngine(config.workspaceDir, eventBus);
-  db.syncMemories(memory.list());
+  if (db.memoryCount('local') === 0) {
+    const initialMemories = memory.list();
+    if (initialMemories.length > 0) db.syncMemories(initialMemories);
+  }
   for (const docName of ['SOUL.md', 'AGENTS.md', 'USER.md', 'HEARTBEAT.md'] as const) {
-    const content = identity.readFile(docName);
-    if (content) db.savePersonalityDoc(docName, content);
+    if (!db.getPersonalityDoc(docName, 'local')) {
+      const content = identity.readFile(docName);
+      if (content) db.savePersonalityDoc(docName, content);
+    }
   }
   eventBus.on('memory.write', () => {
     const latest = memory.list().at(-1);
@@ -155,6 +160,61 @@ export function createDoomBot(options: CreateDoomBotOptions = {}): DoomBot {
     hooks,
   });
 
+  // Cache per-user LanguageModel + DoomAgent to reuse warm HTTP keep-alive pools
+  // and preserve per-user TurnQueue serialization across concurrent turns.
+  const userAgentCache = new Map<string, { sig: string; agent: DoomAgent }>();
+
+  const buildUserAssembler = (cleanUserId: string): ContextAssembler => {
+    const userAssembler: ContextAssembler = Object.create(assembler);
+    userAssembler.assemble = (prompt: string) => {
+      const id = identity.load();
+      const userSoul = db.getPersonalityDoc('SOUL.md', cleanUserId) || id.soul;
+      const userAgents = db.getPersonalityDoc('AGENTS.md', cleanUserId) || id.agents;
+      const userProfile = db.getPersonalityDoc('USER.md', cleanUserId) || id.user;
+      const matchedSkills = skills.match(prompt, 3);
+      const userMemories = db.searchMemories(prompt, { limit: 6, userId: cleanUserId });
+
+      const staticSections: string[] = [];
+      if (userSoul) staticSections.push(`## Identity (SOUL.md)\n${userSoul}`);
+      if (userAgents) staticSections.push(`## Operating Rules (AGENTS.md)\n${userAgents}`);
+      if (userProfile) staticSections.push(`## User Profile (USER.md)\n${userProfile}`);
+
+      let instructions = staticSections.join('\n\n---\n\n');
+      const staticBudget = Math.floor(config.maxContextChars * 0.6);
+      if (instructions.length > staticBudget) {
+        instructions = `${instructions.slice(0, staticBudget - 40)}\n\n[context truncated for budget]`;
+      }
+
+      const dynamicSections: string[] = [];
+      if (matchedSkills.length > 0) {
+        dynamicSections.push(
+          `## Active Skills\n${matchedSkills.map((s) => `### Skill: ${s.name}\n${s.instructions}`).join('\n\n')}`,
+        );
+      }
+      if (userMemories.length > 0) {
+        dynamicSections.push(
+          `## Relevant Memory\n${userMemories.map((m) => `- [${m.entry.tier}] ${m.entry.content}`).join('\n')}`,
+        );
+      }
+
+      let dynamicContext = dynamicSections.join('\n\n---\n\n');
+      const dynamicBudget = Math.max(0, config.maxContextChars - instructions.length);
+      if (dynamicContext.length > dynamicBudget) {
+        dynamicContext = `${dynamicContext.slice(0, Math.max(0, dynamicBudget - 40))}\n\n[context truncated for budget]`;
+      }
+
+      return {
+        instructions,
+        dynamicContext,
+        prefixHash: hashPrefix(instructions),
+        matchedSkills: matchedSkills.map((s) => s.name),
+        memoryCount: userMemories.length,
+        chars: instructions.length + dynamicContext.length,
+      };
+    };
+    return userAssembler;
+  };
+
   const subAgents = new SubAgentManager({
     config,
     model: currentModel,
@@ -170,6 +230,7 @@ export function createDoomBot(options: CreateDoomBotOptions = {}): DoomBot {
 
   const reloadModel = (): void => {
     currentModel = resolveCurrentModel();
+    userAgentCache.clear();
     subAgents.setModel(currentModel);
     currentAgent = new DoomAgent({
       config,
@@ -220,55 +281,37 @@ export function createDoomBot(options: CreateDoomBotOptions = {}): DoomBot {
       reply = await currentAgent.run({ ...opts, sessionId: scopedSessionId });
     } else {
       const userVault = config.model.instance ? undefined : db.getActiveApiKey(cleanUserId);
-      const userModel = userVault
-        ? resolveLanguageModel({
-            ...config.model,
-            provider: userVault.provider,
-            model: userVault.model,
-            apiKey: userVault.apiKey,
-            baseURL: userVault.baseURL,
-          })
-        : currentModel;
+      const sig = userVault
+        ? `${userVault.id}:${userVault.provider}:${userVault.model}:${userVault.baseURL ?? ''}:${userVault.updatedAt}`
+        : `default:${config.model.provider}:${config.model.model}`;
 
-      // Apply per-user personality docs if customized in SQLite
-      const userAssembler: ContextAssembler = Object.create(assembler);
-      userAssembler.assemble = (prompt: string) => {
-        const base = assembler.assemble(prompt);
-        const overrides: string[] = [];
-        const userSoul = db.getPersonalityDoc('SOUL.md', cleanUserId);
-        const userAgents = db.getPersonalityDoc('AGENTS.md', cleanUserId);
-        const userProfile = db.getPersonalityDoc('USER.md', cleanUserId);
-        if (userSoul) overrides.push(`## Identity (SOUL.md)\n${userSoul}`);
-        if (userAgents) overrides.push(`## Operating Rules (AGENTS.md)\n${userAgents}`);
-        if (userProfile) overrides.push(`## User Profile (USER.md)\n${userProfile}`);
-        const userMemories = db.searchMemories(prompt, { limit: 6, userId: cleanUserId });
-        if (userMemories.length > 0) {
-          overrides.push(
-            `## Relevant Memory\n${userMemories.map((m) => `- [${m.entry.tier}] ${m.entry.content}`).join('\n')}`,
-          );
-        }
-        if (overrides.length === 0) return base;
-        const instructions = overrides.join('\n\n---\n\n');
-        return {
-          ...base,
-          instructions,
-          memoryCount: userMemories.length,
-          chars: instructions.length,
-        };
-      };
+      let cached = userAgentCache.get(cleanUserId);
+      if (!cached || cached.sig !== sig) {
+        const userModel = userVault
+          ? resolveLanguageModel({
+              ...config.model,
+              provider: userVault.provider,
+              model: userVault.model,
+              apiKey: userVault.apiKey,
+              baseURL: userVault.baseURL,
+            })
+          : currentModel;
 
-      const userAgent = new DoomAgent({
-        config,
-        model: userModel,
-        sessions,
-        assembler: userAssembler,
-        tools,
-        memory,
-        eventBus,
-        hooks,
-      });
+        const userAgent = new DoomAgent({
+          config,
+          model: userModel,
+          sessions,
+          assembler: buildUserAssembler(cleanUserId),
+          tools,
+          memory,
+          eventBus,
+          hooks,
+        });
+        cached = { sig, agent: userAgent };
+        userAgentCache.set(cleanUserId, cached);
+      }
 
-      reply = await userAgent.run({
+      reply = await cached.agent.run({
         ...opts,
         sessionId: scopedSessionId,
         metadata: { ...opts.metadata, userId: cleanUserId },

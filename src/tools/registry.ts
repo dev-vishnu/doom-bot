@@ -1,14 +1,53 @@
-import { tool as aiTool, type ToolSet } from 'ai';
+import { tool as aiTool, toolSearch, type ToolSet } from 'ai';
 import type { z } from 'zod';
 import type { EventBus } from '../core/event-bus.js';
 import { PolicyDeniedError } from '../core/errors.js';
 import type { DoomBotTool, ToolContext } from '../core/types.js';
 import type { PolicyEngine } from '../policy/engine.js';
 
+export interface ToAiSdkToolsOptions {
+  /** Omit tools already denied by PolicyEngine (e.g. shell_exec when disabled). */
+  pruneDenied?: boolean;
+  /**
+   * Defer non-core tool schemas behind AI SDK v7's native `toolSearch` so
+   * simple turns don't pay ~3,000+ tokens of unused tool definitions.
+   */
+  deferTools?: boolean;
+  /**
+   * Keep eager tool list identical across turns to maximize provider KV/prompt
+   * cache prefix hits. When false, keyword matches in `prompt` promote tools.
+   * Defaults to `false` for maximum cache prefix stability.
+   */
+  promoteByPrompt?: boolean;
+  /** User prompt used when `promoteByPrompt` is true. */
+  prompt?: string;
+}
+
+const CORE_EAGER_TOOLS = new Set([
+  'memory_recall',
+  'memory_write',
+  'fs_read',
+  'fs_list',
+]);
+
+function shouldPromoteForPrompt(name: string, prompt: string): boolean {
+  if (!prompt) return false;
+  const p = prompt.toLowerCase();
+  if (name === 'fs_write' && /\b(write|create|save|edit|update|patch|append|modify|file)\b/.test(p)) return true;
+  if (name === 'fs_search' && /\b(search|find|grep|locate|scan)\b/.test(p)) return true;
+  if (name.startsWith('subagent_') && /\b(sub[\s-]?agent|delegate|spawn|parallel|fanout|worker|researcher|reviewer)\b/.test(p)) return true;
+  if ((name.startsWith('task_') || name === 'goal_run') && /\b(task|goal|plan|todo|objective|milestone|roadmap)\b/.test(p)) return true;
+  if (name === 'shell_exec' && /\b(shell|bash|command|run|exec|terminal|npm|git)\b/.test(p)) return true;
+  const tokens = name.toLowerCase().split('_').filter((t) => t.length >= 3);
+  return tokens.some((t) => p.includes(t));
+}
+
 /**
  * Central Tool Registry.
  * Adapts DoomBotTools (and any plugin-registered app tools) into Vercel AI SDK
- * v7 `ToolSet` entries wrapped with PolicyEngine checks and trace events.
+ * v7 `ToolSet` entries wrapped with PolicyEngine checks, deterministic ordering
+ * (for KV/prompt cache prefix stability), native `deferLoading` + `toolSearch`,
+ * and trace events.
  */
 export class ToolRegistry {
   private readonly tools = new Map<string, DoomBotTool<any, any>>();
@@ -71,17 +110,34 @@ export class ToolRegistry {
   }
 
   /**
-   * Builds a Vercel AI SDK v7 ToolSet bound to the current turn context.
-   * Policy denials are returned as structured error payloads so the model can
-   * explain or pick an alternative instead of crashing the stream.
+   * Builds a deterministically sorted Vercel AI SDK v7 ToolSet bound to the
+   * current turn context. Deterministic ordering + stable core eager tools
+   * keeps the provider KV/prompt cache prefix byte-identical across turns.
    */
-  toAiSdkTools(ctx: ToolContext): ToolSet {
+  toAiSdkTools(ctx: ToolContext, options: ToAiSdkToolsOptions = {}): ToolSet {
     const toolSet: ToolSet = {};
+    const prompt = options.prompt ?? '';
+    const promoteByPrompt = Boolean(options.promoteByPrompt);
+    let deferredCount = 0;
 
-    for (const def of this.tools.values()) {
+    const sortedDefs = [...this.tools.values()].sort((a, b) => a.name.localeCompare(b.name));
+
+    for (const def of sortedDefs) {
+      if (options.pruneDenied && this.policy.evaluate(def).action === 'deny') {
+        continue;
+      }
+
+      const shouldDefer =
+        Boolean(options.deferTools) &&
+        !CORE_EAGER_TOOLS.has(def.name) &&
+        !(promoteByPrompt && shouldPromoteForPrompt(def.name, prompt));
+
+      if (shouldDefer) deferredCount++;
+
       toolSet[def.name] = aiTool({
         description: def.description,
         inputSchema: def.inputSchema,
+        ...(shouldDefer ? { deferLoading: true } : {}),
         execute: async (input) => {
           const startedAt = performance.now();
           this.eventBus?.emit('tool.call', {
@@ -117,6 +173,10 @@ export class ToolRegistry {
           }
         },
       });
+    }
+
+    if (deferredCount > 0) {
+      toolSet.tool_search = toolSearch({ maxResults: 5 });
     }
 
     return toolSet;

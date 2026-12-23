@@ -212,13 +212,13 @@ export interface DoomEventMap {
   'turn.delta': { sessionId: string; delta: string };
   'turn.end': { sessionId: string; text: string; steps: number; durationMs: number; finishReason: string; usage?: TokenUsage };
   'turn.error': { sessionId: string; error: string };
-  'context.built': { sessionId: string; chars: number; skills: string[]; memories: number };
+  'context.built': { sessionId: string; chars: number; skills: string[]; memories: number; toolsEager?: number; toolsDeferred?: number; prefixHash?: string };
   'policy.decision': PolicyDecision & { sessionId: string };
   'tool.call': { sessionId: string; tool: string; scope: CapabilityScope; input: unknown };
   'tool.result': { sessionId: string; tool: string; durationMs: number; ok: boolean; error?: string };
   'memory.write': { tier: 'daily' | 'long-term'; source: string; tags: string[] };
   'memory.flush': { sessionId: string; savedCount: number };
-  'session.compacted': { sessionId: string; before: number; after: number };
+  'session.compacted': { sessionId: string; before: number; after: number; charsBefore?: number; charsAfter?: number };
   'plugin.loaded': { name: string; version: string; tools: number; skills: number; channels: number; routes: number };
   'plugin.unloaded': { name: string };
   'heartbeat.tick': { timestamp: string; jobsTriggered: number };
