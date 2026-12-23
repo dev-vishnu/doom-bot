@@ -3,10 +3,20 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { MemoryEntry, ProviderKind } from '../core/types.js';
-import { decryptSecret, encryptSecret, resolveVaultKey } from './crypto.js';
+import { decryptSecret, deriveUserVaultKey, encryptSecret, resolveVaultKey } from './crypto.js';
+
+export interface StoredUser {
+  id: string;
+  email: string;
+  name: string;
+  picture?: string;
+  createdAt: string;
+  lastLoginAt: string;
+}
 
 export interface StoredKeyMetadata {
   id: string;
+  userId: string;
   provider: ProviderKind;
   label: string;
   model: string;
@@ -19,6 +29,14 @@ export interface StoredKeyMetadata {
 
 export interface DecryptedProviderKey extends StoredKeyMetadata {
   apiKey: string;
+}
+
+export interface StoredSessionRecord {
+  id: string;
+  userId: string;
+  title: string;
+  messageCount: number;
+  updatedAt: string;
 }
 
 export interface HybridSearchHit {
@@ -45,12 +63,14 @@ function cosineSimilarity(a: number[], b: number[]): number {
 }
 
 /**
- * Modern local-first agent database built on Node.js 22 native `node:sqlite`.
+ * Modern local-first agent database built on Node.js 22+ native `node:sqlite`.
  *
- * Stores:
- * 1. `api_keys`         — AES-256-GCM encrypted provider API keys (never plaintext!)
- * 2. `memories` + FTS5  — BM25 full-text + optional vector hybrid memory with RRF
- * 3. `personality_docs` — Synced snapshots of SOUL.md, AGENTS.md, USER.md, HEARTBEAT.md
+ * Multi-user isolation:
+ * 1. `users`                 — Google-authenticated user profiles
+ * 2. `api_keys`              — Per-user AES-256-GCM encrypted keys using HKDF/HMAC-derived per-user keys
+ * 3. `memories` + FTS5       — Per-user BM25 full-text + optional vector hybrid memory with RRF
+ * 4. `user_personality_docs` — Per-user SOUL/AGENTS/USER/HEARTBEAT docs
+ * 5. `user_sessions`         — Per-user multi-session transcripts & titles
  */
 export class DoomDatabase {
   readonly dbPath: string;
@@ -67,13 +87,34 @@ export class DoomDatabase {
     this.migrate();
   }
 
+  private userEncryptionKey(userId: string): Buffer {
+    return deriveUserVaultKey(this.vaultKey, userId);
+  }
+
+  private ensureColumn(table: string, column: string, definition: string): void {
+    const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === column)) {
+      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    }
+  }
+
   private migrate(): void {
     this.db.exec(`
       PRAGMA journal_mode = WAL;
       PRAGMA foreign_keys = ON;
 
+      CREATE TABLE IF NOT EXISTS users (
+        id TEXT PRIMARY KEY,
+        email TEXT NOT NULL UNIQUE,
+        name TEXT NOT NULL,
+        picture TEXT,
+        created_at TEXT NOT NULL,
+        last_login_at TEXT NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS api_keys (
         id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL DEFAULT 'local',
         provider TEXT NOT NULL,
         label TEXT NOT NULL,
         model TEXT NOT NULL,
@@ -89,6 +130,7 @@ export class DoomDatabase {
 
       CREATE TABLE IF NOT EXISTS memories (
         id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL DEFAULT 'local',
         tier TEXT NOT NULL,
         content TEXT NOT NULL,
         source TEXT NOT NULL,
@@ -123,12 +165,75 @@ export class DoomDatabase {
         content TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS user_personality_docs (
+        user_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        content TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (user_id, name)
+      );
+
+      CREATE TABLE IF NOT EXISTS user_sessions (
+        user_id TEXT NOT NULL,
+        id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        messages_json TEXT NOT NULL DEFAULT '[]',
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (user_id, id)
+      );
+    `);
+
+    // Idempotent upgrades for existing pre-multi-user DB files
+    this.ensureColumn('api_keys', 'user_id', "TEXT NOT NULL DEFAULT 'local'");
+    this.ensureColumn('memories', 'user_id', "TEXT NOT NULL DEFAULT 'local'");
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_api_keys_user ON api_keys(user_id);
+      CREATE INDEX IF NOT EXISTS idx_memories_user ON memories(user_id);
+      CREATE INDEX IF NOT EXISTS idx_sessions_user ON user_sessions(user_id, updated_at DESC);
     `);
   }
 
-  // ── Encrypted API Key Vault ─────────────────────────────────────────────
+  getMasterVaultKey(): Buffer {
+    return this.vaultKey;
+  }
+
+  // ── Users ───────────────────────────────────────────────────────────────
+
+  upsertUser(input: { id: string; email: string; name: string; picture?: string }): StoredUser {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO users (id, email, name, picture, created_at, last_login_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           email = excluded.email,
+           name = excluded.name,
+           picture = COALESCE(excluded.picture, users.picture),
+           last_login_at = excluded.last_login_at`,
+      )
+      .run(input.id, input.email, input.name, input.picture ?? null, now, now);
+
+    return this.getUser(input.id)!;
+  }
+
+  getUser(id: string): StoredUser | undefined {
+    const row = this.db.prepare('SELECT * FROM users WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+    if (!row) return undefined;
+    return {
+      id: String(row.id),
+      email: String(row.email),
+      name: String(row.name),
+      picture: row.picture ? String(row.picture) : undefined,
+      createdAt: String(row.created_at),
+      lastLoginAt: String(row.last_login_at),
+    };
+  }
+
+  // ── Per-User Encrypted API Key Vault ────────────────────────────────────
 
   saveApiKey(input: {
+    userId?: string;
     provider: ProviderKind;
     apiKey: string;
     model: string;
@@ -141,23 +246,25 @@ export class DoomDatabase {
       throw new Error('API key cannot be empty.');
     }
 
+    const userId = input.userId?.trim() || 'local';
     const id = `key_${crypto.randomBytes(4).toString('hex')}`;
     const now = new Date().toISOString();
-    const enc = encryptSecret(trimmedKey, this.vaultKey);
+    const enc = encryptSecret(trimmedKey, this.userEncryptionKey(userId));
     const shouldActivate = input.activate !== false;
 
     if (shouldActivate) {
-      this.db.prepare('UPDATE api_keys SET is_active = 0').run();
+      this.db.prepare('UPDATE api_keys SET is_active = 0 WHERE user_id = ?').run(userId);
     }
 
     const label = input.label?.trim() || `${input.provider} (${input.model})`;
     this.db
       .prepare(
-        `INSERT INTO api_keys (id, provider, label, model, base_url, ciphertext, iv, auth_tag, key_hint, is_active, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO api_keys (id, user_id, provider, label, model, base_url, ciphertext, iv, auth_tag, key_hint, is_active, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
+        userId,
         input.provider,
         label,
         input.model,
@@ -173,6 +280,7 @@ export class DoomDatabase {
 
     return {
       id,
+      userId,
       provider: input.provider,
       label,
       model: input.model,
@@ -187,13 +295,19 @@ export class DoomDatabase {
   /**
    * Lists stored API keys with masked hints ONLY — plaintext never leaves the DB layer.
    */
-  listApiKeys(): StoredKeyMetadata[] {
+  listApiKeys(userId = 'local'): StoredKeyMetadata[] {
     const rows = this.db
-      .prepare('SELECT id, provider, label, model, base_url, key_hint, is_active, created_at, updated_at FROM api_keys ORDER BY is_active DESC, updated_at DESC')
-      .all() as Array<Record<string, unknown>>;
+      .prepare(
+        `SELECT id, user_id, provider, label, model, base_url, key_hint, is_active, created_at, updated_at
+         FROM api_keys
+         WHERE user_id = ?
+         ORDER BY is_active DESC, updated_at DESC`,
+      )
+      .all(userId) as Array<Record<string, unknown>>;
 
     return rows.map((r) => ({
       id: String(r.id),
+      userId: String(r.user_id),
       provider: String(r.provider) as ProviderKind,
       label: String(r.label),
       model: String(r.model),
@@ -205,53 +319,64 @@ export class DoomDatabase {
     }));
   }
 
-  getActiveApiKey(): DecryptedProviderKey | undefined {
+  getActiveApiKey(userId = 'local'): DecryptedProviderKey | undefined {
     const row = this.db
-      .prepare('SELECT * FROM api_keys WHERE is_active = 1 LIMIT 1')
-      .get() as Record<string, unknown> | undefined;
+      .prepare('SELECT * FROM api_keys WHERE user_id = ? AND is_active = 1 LIMIT 1')
+      .get(userId) as Record<string, unknown> | undefined;
     if (!row) return undefined;
-    return this.decryptRow(row);
+    return this.decryptRow(row, userId);
   }
 
-  getDecryptedApiKey(id: string): DecryptedProviderKey | undefined {
+  getDecryptedApiKey(id: string, userId = 'local'): DecryptedProviderKey | undefined {
     const row = this.db
-      .prepare('SELECT * FROM api_keys WHERE id = ?')
-      .get(id) as Record<string, unknown> | undefined;
+      .prepare('SELECT * FROM api_keys WHERE id = ? AND user_id = ?')
+      .get(id, userId) as Record<string, unknown> | undefined;
     if (!row) return undefined;
-    return this.decryptRow(row);
+    return this.decryptRow(row, userId);
   }
 
-  activateApiKey(id: string): boolean {
-    const exists = this.db.prepare('SELECT id FROM api_keys WHERE id = ?').get(id);
+  activateApiKey(id: string, userId = 'local'): boolean {
+    const exists = this.db
+      .prepare('SELECT id FROM api_keys WHERE id = ? AND user_id = ?')
+      .get(id, userId);
     if (!exists) return false;
-    this.db.prepare('UPDATE api_keys SET is_active = 0').run();
+    this.db.prepare('UPDATE api_keys SET is_active = 0 WHERE user_id = ?').run(userId);
     this.db
-      .prepare('UPDATE api_keys SET is_active = 1, updated_at = ? WHERE id = ?')
-      .run(new Date().toISOString(), id);
+      .prepare('UPDATE api_keys SET is_active = 1, updated_at = ? WHERE id = ? AND user_id = ?')
+      .run(new Date().toISOString(), id, userId);
     return true;
   }
 
-  deleteApiKey(id: string): boolean {
-    const info = this.db.prepare('DELETE FROM api_keys WHERE id = ?').run(id);
+  deleteApiKey(id: string, userId = 'local'): boolean {
+    const info = this.db
+      .prepare('DELETE FROM api_keys WHERE id = ? AND user_id = ?')
+      .run(id, userId);
     return Number(info.changes ?? 0) > 0;
   }
 
-  /** Raw ciphertext accessor for security verification tests. */
-  getRawKeyRow(id: string): Record<string, unknown> | undefined {
+  /** Raw ciphertext accessor scoped by user for envelope export & security tests. */
+  getRawKeyRow(id: string, userId?: string): Record<string, unknown> | undefined {
+    if (userId) {
+      return this.db
+        .prepare('SELECT * FROM api_keys WHERE id = ? AND user_id = ?')
+        .get(id, userId) as Record<string, unknown> | undefined;
+    }
     return this.db.prepare('SELECT * FROM api_keys WHERE id = ?').get(id) as Record<string, unknown> | undefined;
   }
 
-  private decryptRow(row: Record<string, unknown>): DecryptedProviderKey {
+  private decryptRow(row: Record<string, unknown>, userId: string): DecryptedProviderKey {
+    const rowUserId = String(row.user_id ?? userId);
     const apiKey = decryptSecret(
       {
         ciphertext: String(row.ciphertext),
         iv: String(row.iv),
         authTag: String(row.auth_tag),
       },
-      this.vaultKey,
+      this.userEncryptionKey(rowUserId),
     );
     return {
       id: String(row.id),
+      userId: rowUserId,
       provider: String(row.provider) as ProviderKind,
       label: String(row.label),
       model: String(row.model),
@@ -264,13 +389,13 @@ export class DoomDatabase {
     };
   }
 
-  // ── Hybrid Memory (SQLite FTS5 BM25 + optional Vector RRF) ─────────────
+  // ── Per-User Hybrid Memory (SQLite FTS5 BM25 + optional Vector RRF) ─────
 
-  upsertMemory(entry: MemoryEntry, embedding?: number[]): void {
+  upsertMemory(entry: MemoryEntry, embedding?: number[], userId = 'local'): void {
     this.db
       .prepare(
-        `INSERT INTO memories (id, tier, content, source, session_id, tags_json, embedding_json, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO memories (id, user_id, tier, content, source, session_id, tags_json, embedding_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            content = excluded.content,
            tags_json = excluded.tags_json,
@@ -278,6 +403,7 @@ export class DoomDatabase {
       )
       .run(
         entry.id,
+        userId,
         entry.tier,
         entry.content,
         entry.source,
@@ -288,18 +414,25 @@ export class DoomDatabase {
       );
   }
 
-  syncMemories(entries: MemoryEntry[]): void {
+  syncMemories(entries: MemoryEntry[], userId = 'local'): void {
     for (const entry of entries) {
-      this.upsertMemory(entry);
+      this.upsertMemory(entry, undefined, userId);
     }
   }
 
-  /**
-   * Hybrid recall combining SQLite FTS5 BM25 ranking with optional cosine
-   * vector similarity using Reciprocal Rank Fusion (RRF, k=60).
-   */
-  searchMemories(query: string, options: { limit?: number; queryEmbedding?: number[] } = {}): HybridSearchHit[] {
+  listMemories(userId = 'local', limit = 50): MemoryEntry[] {
+    const rows = this.db
+      .prepare('SELECT * FROM memories WHERE user_id = ? ORDER BY created_at DESC LIMIT ?')
+      .all(userId, limit) as Array<Record<string, unknown>>;
+    return rows.map(rowToMemoryEntry).reverse();
+  }
+
+  searchMemories(
+    query: string,
+    options: { limit?: number; queryEmbedding?: number[]; userId?: string } = {},
+  ): HybridSearchHit[] {
     const limit = options.limit ?? 6;
+    const userId = options.userId ?? 'local';
     const ftsQuery = query
       .toLowerCase()
       .split(/[^a-z0-9_]+/)
@@ -316,11 +449,11 @@ export class DoomDatabase {
           `SELECT m.*, bm25(memories_fts) AS rank_score
            FROM memories_fts f
            JOIN memories m ON m.rowid = f.rowid
-           WHERE memories_fts MATCH ?
+           WHERE memories_fts MATCH ? AND m.user_id = ?
            ORDER BY rank_score ASC
            LIMIT ?`,
         )
-        .all(ftsQuery, limit * 3) as Array<Record<string, unknown>>;
+        .all(ftsQuery, userId, limit * 3) as Array<Record<string, unknown>>;
 
       ftsRows.forEach((row, idx) => {
         const entry = rowToMemoryEntry(row);
@@ -332,8 +465,8 @@ export class DoomDatabase {
     const vectorRanks = new Map<string, number>();
     if (options.queryEmbedding && options.queryEmbedding.length > 0) {
       const vecRows = this.db
-        .prepare('SELECT * FROM memories WHERE embedding_json IS NOT NULL')
-        .all() as Array<Record<string, unknown>>;
+        .prepare('SELECT * FROM memories WHERE user_id = ? AND embedding_json IS NOT NULL')
+        .all(userId) as Array<Record<string, unknown>>;
 
       const scored = vecRows
         .map((row) => {
@@ -353,8 +486,8 @@ export class DoomDatabase {
 
     if (entryMap.size === 0 && !ftsQuery) {
       const recent = this.db
-        .prepare('SELECT * FROM memories ORDER BY created_at DESC LIMIT ?')
-        .all(limit) as Array<Record<string, unknown>>;
+        .prepare('SELECT * FROM memories WHERE user_id = ? ORDER BY created_at DESC LIMIT ?')
+        .all(userId, limit) as Array<Record<string, unknown>>;
       return recent.map((row, idx) => ({
         entry: rowToMemoryEntry(row),
         score: Number((1 - idx * 0.05).toFixed(4)),
@@ -381,32 +514,130 @@ export class DoomDatabase {
     return hits.sort((a, b) => b.score - a.score).slice(0, limit);
   }
 
-  memoryCount(): number {
+  memoryCount(userId?: string): number {
+    if (userId) {
+      const row = this.db
+        .prepare('SELECT COUNT(*) AS cnt FROM memories WHERE user_id = ?')
+        .get(userId) as { cnt: number };
+      return Number(row?.cnt ?? 0);
+    }
     const row = this.db.prepare('SELECT COUNT(*) AS cnt FROM memories').get() as { cnt: number };
     return Number(row?.cnt ?? 0);
   }
 
-  // ── Personality Docs (SOUL/AGENTS/USER/HEARTBEAT synced snapshots) ─────
+  // ── Per-User Personality Docs ───────────────────────────────────────────
 
-  savePersonalityDoc(name: string, content: string): void {
+  savePersonalityDoc(name: string, content: string, userId = 'local'): void {
+    const now = new Date().toISOString();
     this.db
       .prepare(
-        `INSERT INTO personality_docs (name, content, updated_at) VALUES (?, ?, ?)
-         ON CONFLICT(name) DO UPDATE SET content = excluded.content, updated_at = excluded.updated_at`,
+        `INSERT INTO user_personality_docs (user_id, name, content, updated_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT(user_id, name) DO UPDATE SET content = excluded.content, updated_at = excluded.updated_at`,
       )
-      .run(name, content, new Date().toISOString());
+      .run(userId, name, content, now);
+    if (userId === 'local') {
+      this.db
+        .prepare(
+          `INSERT INTO personality_docs (name, content, updated_at) VALUES (?, ?, ?)
+           ON CONFLICT(name) DO UPDATE SET content = excluded.content, updated_at = excluded.updated_at`,
+        )
+        .run(name, content, now);
+    }
   }
 
-  getPersonalityDoc(name: string): string | undefined {
+  getPersonalityDoc(name: string, userId = 'local'): string | undefined {
     const row = this.db
-      .prepare('SELECT content FROM personality_docs WHERE name = ?')
-      .get(name) as { content: string } | undefined;
-    return row?.content;
+      .prepare('SELECT content FROM user_personality_docs WHERE user_id = ? AND name = ?')
+      .get(userId, name) as { content: string } | undefined;
+    if (row) return row.content;
+    if (userId === 'local') {
+      const legacy = this.db
+        .prepare('SELECT content FROM personality_docs WHERE name = ?')
+        .get(name) as { content: string } | undefined;
+      return legacy?.content;
+    }
+    return undefined;
+  }
+
+  // ── Per-User Multi-Session History ──────────────────────────────────────
+
+  saveUserSession(userId: string, sessionId: string, messages: unknown[], title?: string): void {
+    const now = new Date().toISOString();
+    const derivedTitle = title?.trim() || deriveSessionTitle(messages, sessionId);
+    this.db
+      .prepare(
+        `INSERT INTO user_sessions (user_id, id, title, messages_json, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(user_id, id) DO UPDATE SET
+           title = COALESCE(excluded.title, user_sessions.title),
+           messages_json = excluded.messages_json,
+           updated_at = excluded.updated_at`,
+      )
+      .run(userId, sessionId, derivedTitle, JSON.stringify(messages), now);
+  }
+
+  listUserSessions(userId: string): StoredSessionRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT user_id, id, title, messages_json, updated_at
+         FROM user_sessions
+         WHERE user_id = ?
+         ORDER BY updated_at DESC`,
+      )
+      .all(userId) as Array<Record<string, unknown>>;
+
+    return rows.map((r) => {
+      let count = 0;
+      try {
+        const parsed = JSON.parse(String(r.messages_json ?? '[]'));
+        count = Array.isArray(parsed) ? parsed.length : 0;
+      } catch {
+        count = 0;
+      }
+      return {
+        id: String(r.id),
+        userId: String(r.user_id),
+        title: String(r.title),
+        messageCount: count,
+        updatedAt: String(r.updated_at),
+      };
+    });
+  }
+
+  getUserSessionMessages(userId: string, sessionId: string): unknown[] {
+    const row = this.db
+      .prepare('SELECT messages_json FROM user_sessions WHERE user_id = ? AND id = ?')
+      .get(userId, sessionId) as { messages_json: string } | undefined;
+    if (!row) return [];
+    try {
+      const parsed = JSON.parse(row.messages_json);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+
+  deleteUserSession(userId: string, sessionId: string): boolean {
+    const info = this.db
+      .prepare('DELETE FROM user_sessions WHERE user_id = ? AND id = ?')
+      .run(userId, sessionId);
+    return Number(info.changes ?? 0) > 0;
   }
 
   close(): void {
     this.db.close();
   }
+}
+
+function deriveSessionTitle(messages: unknown[], fallback: string): string {
+  for (const m of messages) {
+    const rec = m as { role?: string; content?: unknown };
+    if (rec?.role === 'user' && typeof rec.content === 'string' && rec.content.trim()) {
+      const clean = rec.content.trim().replace(/\s+/g, ' ');
+      return clean.length > 42 ? `${clean.slice(0, 42)}…` : clean;
+    }
+  }
+  return fallback;
 }
 
 function rowToMemoryEntry(row: Record<string, unknown>): MemoryEntry {

@@ -39,6 +39,17 @@ export function resolveVaultKey(workspaceDir: string, env: NodeJS.ProcessEnv = p
 }
 
 /**
+ * Derives an isolated 32-byte AES-256-GCM key bound to a specific user ID.
+ * Ciphertext saved under User A can never be decrypted using User B's key.
+ */
+export function deriveUserVaultKey(masterKey: Buffer, userId: string): Buffer {
+  return crypto
+    .createHmac('sha256', masterKey)
+    .update(`doom-bot:user-vault:v1:${userId}`)
+    .digest();
+}
+
+/**
  * Creates a safe display hint (e.g. `sk-a...9x4z`) without leaking the key.
  */
 export function maskSecret(secret: string): string {

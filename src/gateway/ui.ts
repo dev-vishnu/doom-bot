@@ -10,6 +10,8 @@ export function renderControlUi(botName = 'Doom Bot'): string {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#09090b" />
+  <link rel="manifest" href="/manifest.webmanifest" />
   <title>${safeName}</title>
   <style>
     :root {
@@ -28,6 +30,7 @@ export function renderControlUi(botName = 'Doom Bot'): string {
       --ok: #22c55e;
       --ok-soft: rgba(34, 197, 94, 0.12);
       --warn: #eab308;
+      --warn-soft: rgba(234, 179, 8, 0.1);
       --bad: #ef4444;
       --bad-soft: rgba(239, 68, 68, 0.1);
       --radius: 10px;
@@ -47,14 +50,14 @@ export function renderControlUi(botName = 'Doom Bot'): string {
     }
     .app {
       display: grid;
-      grid-template-rows: 52px 1fr;
+      grid-template-rows: 52px auto 1fr;
       height: 100dvh;
     }
     header {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 12px;
+      gap: 10px;
       padding: 0 20px;
       border-bottom: 1px solid var(--border);
       background: var(--bg);
@@ -66,13 +69,16 @@ export function renderControlUi(botName = 'Doom Bot'): string {
       font-size: 14px;
       font-weight: 600;
       letter-spacing: -0.015em;
+      white-space: nowrap;
     }
     .status-dot {
       width: 7px;
       height: 7px;
       border-radius: 999px;
       background: var(--ok);
+      flex-shrink: 0;
     }
+    .status-dot.offline { background: var(--warn); }
     .model-badge {
       font-family: var(--mono);
       font-size: 11px;
@@ -83,19 +89,86 @@ export function renderControlUi(botName = 'Doom Bot'): string {
       background: var(--surface);
       white-space: nowrap;
     }
+    .user-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      color: var(--text-2);
+      padding: 3px 4px 3px 6px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      text-decoration: none;
+      white-space: nowrap;
+      max-width: 220px;
+    }
+    .user-chip.clickable { cursor: pointer; padding: 4px 10px; color: var(--text-2); }
+    .user-chip.clickable:hover { border-color: var(--border-strong); color: var(--text); }
+    .user-chip.signin { padding: 4px 10px; color: var(--text); }
+    .user-chip.signin:hover { background: var(--surface-2); border-color: var(--border-strong); }
+    .user-avatar {
+      width: 20px;
+      height: 20px;
+      border-radius: 999px;
+      object-fit: cover;
+      flex-shrink: 0;
+      border: 1px solid var(--border);
+    }
+    .user-name {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: 96px;
+      color: var(--text);
+      font-weight: 500;
+    }
+    .user-out {
+      background: transparent;
+      border: none;
+      color: var(--text-3);
+      font-family: inherit;
+      font-size: 11px;
+      padding: 3px 7px;
+      border-radius: 999px;
+      cursor: pointer;
+    }
+    .user-out:hover { color: var(--text); background: var(--surface-2); }
+    .banners { display: flex; flex-direction: column; }
+    .banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 7px 20px;
+      font-size: 12px;
+      border-bottom: 1px solid var(--border);
+    }
+    .banner-offline {
+      background: var(--warn-soft);
+      color: #fde047;
+    }
+    .banner-error {
+      background: var(--bad-soft);
+      color: #fca5a5;
+    }
+    .banner-info {
+      background: var(--surface);
+      color: var(--text-2);
+    }
     main {
       display: grid;
       grid-template-columns: 1fr 400px;
       min-height: 0;
       position: relative;
     }
-    .header-right { display: flex; align-items: center; gap: 8px; }
+    .header-right { display: flex; align-items: center; gap: 8px; min-width: 0; }
     .mobile-toggle { display: none; }
     .drawer-head { display: none; }
     .drawer-backdrop { display: none; }
     @media (max-width: 900px) {
       header { padding: 0 12px; }
-      .model-badge { max-width: 145px; overflow: hidden; text-overflow: ellipsis; }
+      .banner { padding: 7px 12px; }
+      .model-badge { max-width: 115px; overflow: hidden; text-overflow: ellipsis; }
       .mobile-toggle { display: inline-flex; }
       main { grid-template-columns: 1fr; }
       .sidebar {
@@ -131,6 +204,10 @@ export function renderControlUi(botName = 'Doom Bot'): string {
       .btn { min-height: 40px; }
       .composer input, input.ctrl, select.ctrl, textarea.ctrl { font-size: 16px; }
     }
+    @media (max-width: 560px) {
+      .model-badge { display: none; }
+      .user-name { display: none; }
+    }
     /* Chat column */
     .chat-pane {
       display: flex;
@@ -142,14 +219,16 @@ export function renderControlUi(botName = 'Doom Bot'): string {
       display: flex;
       align-items: center;
       justify-content: space-between;
+      gap: 8px;
       padding: 10px 20px;
       border-bottom: 1px solid var(--border);
       font-size: 12px;
       color: var(--text-3);
     }
-    .session-wrap { display: flex; align-items: center; gap: 8px; }
-    .session-input {
-      width: 110px;
+    .session-wrap { display: flex; align-items: center; gap: 6px; min-width: 0; }
+    .session-select {
+      max-width: 220px;
+      min-width: 112px;
       padding: 4px 8px;
       font-family: var(--mono);
       font-size: 11px;
@@ -157,7 +236,25 @@ export function renderControlUi(botName = 'Doom Bot'): string {
       border: 1px solid var(--border);
       border-radius: 6px;
       color: var(--text);
+      outline: none;
     }
+    .session-select:focus { border-color: var(--border-strong); }
+    .icon-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 26px;
+      height: 26px;
+      padding: 0;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text-2);
+      font-size: 15px;
+      line-height: 1;
+      cursor: pointer;
+    }
+    .icon-btn:hover { color: var(--text); border-color: var(--border-strong); background: var(--surface-2); }
     .messages {
       flex: 1;
       overflow-y: auto;
@@ -431,21 +528,40 @@ export function renderControlUi(botName = 'Doom Bot'): string {
   <div class="app">
     <header>
       <div class="brand">
-        <span class="status-dot"></span>
+        <span class="status-dot" id="statusDot"></span>
         <span>${safeName}</span>
       </div>
       <div class="header-right">
         <span class="model-badge" id="modelBadge">Connecting…</span>
+        <span id="userSlot"></span>
         <button class="btn btn-secondary mobile-toggle" id="openDrawerBtn" type="button" aria-label="Open panel">Panel</button>
       </div>
     </header>
+
+    <div class="banners" id="banners">
+      <div class="banner banner-offline hidden" id="offlineBanner">
+        <span id="offlineText">Offline — messages will be queued and sent when you reconnect.</span>
+        <button class="btn btn-ghost" id="flushQueueBtn" type="button" style="padding:2px 8px;">Sync</button>
+      </div>
+      <div class="banner banner-error hidden" id="authErrorBanner">
+        <span id="authErrorText"></span>
+        <button class="btn btn-ghost" id="dismissErrorBtn" type="button" style="padding:2px 8px;">Dismiss</button>
+      </div>
+      <div class="banner banner-info hidden" id="infoBanner">
+        <span id="infoText"></span>
+        <button class="btn btn-ghost" id="dismissInfoBtn" type="button" style="padding:2px 8px;">Close</button>
+      </div>
+    </div>
 
     <main>
       <section class="chat-pane">
         <div class="chat-bar">
           <div class="session-wrap">
             <span>Session</span>
-            <input class="session-input" id="sessionId" value="main" aria-label="Session ID" />
+            <select class="session-select" id="sessionId" aria-label="Session">
+              <option value="main">main</option>
+            </select>
+            <button class="icon-btn" id="newSessionBtn" type="button" title="New session" aria-label="New session">+</button>
           </div>
           <button class="btn btn-ghost" id="clearBtn" type="button">Clear</button>
         </div>
@@ -487,7 +603,7 @@ export function renderControlUi(botName = 'Doom Bot'): string {
         <div id="tab-keys" class="panel">
           <div class="section">
             <div class="section-head"><span>API Key</span></div>
-            <p class="hint">Keys are encrypted server-side at rest and never returned to the browser.</p>
+            <p class="hint">Keys are encrypted per account at rest and never returned in plain text.</p>
             <form id="keyForm" style="display:flex;flex-direction:column;gap:9px;">
               <div class="row">
                 <div class="field grow">
@@ -620,15 +736,52 @@ export function renderControlUi(botName = 'Doom Bot'): string {
     const promptEl = document.getElementById('prompt');
     const sessionEl = document.getElementById('sessionId');
     const sendBtn = document.getElementById('sendBtn');
+    const userSlot = document.getElementById('userSlot');
+    const statusDot = document.getElementById('statusDot');
+    const offlineBanner = document.getElementById('offlineBanner');
+    const offlineText = document.getElementById('offlineText');
+    const flushQueueBtn = document.getElementById('flushQueueBtn');
+    const authErrorBanner = document.getElementById('authErrorBanner');
+    const authErrorText = document.getElementById('authErrorText');
+    const infoBanner = document.getElementById('infoBanner');
+    const infoText = document.getElementById('infoText');
 
-    const ENVELOPE_KEY = 'doom_key_envelope';
+    let currentUser = null;
+    let currentUserId = 'local';
+    let googleEnabled = false;
+    let isFlushingQueue = false;
+    let sessionsCache = [];
+
+    function lsGet(key, fallback) {
+      try {
+        const raw = localStorage.getItem(key);
+        return raw ? JSON.parse(raw) : fallback;
+      } catch { return fallback; }
+    }
+    function lsSet(key, val) {
+      try { localStorage.setItem(key, JSON.stringify(val)); } catch {}
+    }
+    function lsDel(key) {
+      try { localStorage.removeItem(key); } catch {}
+    }
+
+    function envelopeKey(uid = currentUserId) {
+      return 'doom_key_envelope:' + uid;
+    }
+    function cacheKey(name, uid = currentUserId) {
+      return 'doom:cache:' + uid + ':' + name;
+    }
+    function outboxKey(uid = currentUserId) {
+      return 'doom:outbox:' + uid;
+    }
+
     function getEnvelope() {
-      try { return sessionStorage.getItem(ENVELOPE_KEY) || ''; } catch { return ''; }
+      try { return localStorage.getItem(envelopeKey()) || ''; } catch { return ''; }
     }
     function setEnvelope(val) {
       try {
-        if (val) sessionStorage.setItem(ENVELOPE_KEY, val);
-        else sessionStorage.removeItem(ENVELOPE_KEY);
+        if (val) localStorage.setItem(envelopeKey(), val);
+        else localStorage.removeItem(envelopeKey());
       } catch {}
     }
     function authHeaders(extra = {}) {
@@ -643,10 +796,146 @@ export function renderControlUi(botName = 'Doom Bot'): string {
       el.className = 'msg-line' + (kind ? ' msg-' + kind : '');
     }
 
-    function addMessage(role, text, meta = '') {
+    function showInfo(text) {
+      infoText.textContent = text;
+      infoBanner.classList.remove('hidden');
+    }
+    document.getElementById('dismissInfoBtn').addEventListener('click', () => infoBanner.classList.add('hidden'));
+    document.getElementById('dismissErrorBtn').addEventListener('click', () => authErrorBanner.classList.add('hidden'));
+
+    function checkAuthErrorParam() {
+      const params = new URLSearchParams(window.location.search);
+      const err = params.get('auth_error');
+      if (err) {
+        authErrorText.textContent = 'Sign-in failed: ' + err;
+        authErrorBanner.classList.remove('hidden');
+        params.delete('auth_error');
+        const next = window.location.pathname + (params.toString() ? '?' + params.toString() : '');
+        window.history.replaceState({}, '', next);
+      }
+    }
+
+    function getOutbox() {
+      return lsGet(outboxKey(), []);
+    }
+    function setOutbox(items) {
+      lsSet(outboxKey(), items);
+      updateOfflineUI();
+    }
+    function updateOfflineUI() {
+      const online = navigator.onLine;
+      const queued = getOutbox().length;
+      statusDot.classList.toggle('offline', !online);
+      if (!online) {
+        offlineText.textContent = queued
+          ? 'Offline — ' + queued + ' queued message(s) waiting to send.'
+          : 'Offline — messages will be queued and sent when you reconnect.';
+        offlineBanner.classList.remove('hidden');
+        flushQueueBtn.classList.add('hidden');
+      } else if (queued > 0) {
+        offlineText.textContent = queued + ' queued message(s) ready to sync.';
+        offlineBanner.classList.remove('hidden');
+        flushQueueBtn.classList.remove('hidden');
+      } else {
+        offlineBanner.classList.add('hidden');
+      }
+    }
+
+    function renderUserChip() {
+      userSlot.innerHTML = '';
+      if (currentUser) {
+        const chip = document.createElement('span');
+        chip.className = 'user-chip';
+        if (currentUser.picture) {
+          const img = document.createElement('img');
+          img.className = 'user-avatar';
+          img.src = currentUser.picture;
+          img.alt = '';
+          img.referrerPolicy = 'no-referrer';
+          chip.appendChild(img);
+        }
+        const nameEl = document.createElement('span');
+        nameEl.className = 'user-name';
+        const display = (currentUser.name || currentUser.email || 'Account').split(' ')[0];
+        nameEl.textContent = display;
+        nameEl.title = currentUser.email || currentUser.name || '';
+        const out = document.createElement('button');
+        out.type = 'button';
+        out.className = 'user-out';
+        out.textContent = 'Sign out';
+        out.onclick = async () => {
+          const prevUid = currentUserId;
+          try { await fetch('/api/auth/logout', { method: 'POST' }); } catch {}
+          lsDel(envelopeKey(prevUid));
+          currentUser = null;
+          currentUserId = 'local';
+          window.location.reload();
+        };
+        chip.append(nameEl, out);
+        userSlot.appendChild(chip);
+      } else if (googleEnabled) {
+        const a = document.createElement('a');
+        a.className = 'user-chip signin';
+        a.href = '/api/auth/google';
+        a.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" aria-hidden="true"><path fill="#EA4335" d="M12 10.2v3.9h5.5c-.2 1.3-1.5 3.9-5.5 3.9-3.3 0-6-2.7-6-6s2.7-6 6-6c1.9 0 3.1.8 3.9 1.5l2.6-2.5C16.8 3.4 14.6 2.5 12 2.5 6.8 2.5 2.5 6.8 2.5 12s4.3 9.5 9.5 9.5c5.5 0 9.1-3.8 9.1-9.2 0-.6-.1-1.1-.1-1.6H12z"/></svg><span>Sign in</span>';
+        userSlot.appendChild(a);
+      } else {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'user-chip clickable';
+        btn.textContent = 'Local';
+        btn.title = 'Configure Google login';
+        btn.onclick = () => showInfo('Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET on the server to enable Google sign-in.');
+        userSlot.appendChild(btn);
+      }
+    }
+
+    async function loadAuth() {
+      try {
+        const me = await fetch('/api/auth/me').then((r) => r.json());
+        googleEnabled = Boolean(me.googleEnabled);
+        currentUser = me.authenticated && me.user ? me.user : null;
+        currentUserId = currentUser ? currentUser.id : 'local';
+        lsSet('doom:last_user', { user: currentUser, googleEnabled });
+      } catch {
+        const cached = lsGet('doom:last_user', null);
+        if (cached) {
+          currentUser = cached.user || null;
+          currentUserId = currentUser ? currentUser.id : 'local';
+          googleEnabled = Boolean(cached.googleEnabled);
+        }
+      }
+      renderUserChip();
+      updateOfflineUI();
+    }
+
+    function extractMessageText(content) {
+      if (typeof content === 'string') return content;
+      if (Array.isArray(content)) {
+        return content
+          .map((p) => (p && typeof p === 'object' && p.type === 'text' ? String(p.text || '') : ''))
+          .filter(Boolean)
+          .join('');
+      }
+      return '';
+    }
+
+    function getCachedMessages(sid) {
+      return lsGet(cacheKey('msgs:' + sid), []);
+    }
+    function saveCachedMessages(sid, msgs) {
+      lsSet(cacheKey('msgs:' + sid), msgs.slice(-120));
+    }
+    function appendCachedMessage(sid, msg) {
+      const list = getCachedMessages(sid);
+      list.push(msg);
+      saveCachedMessages(sid, list);
+    }
+
+    function addMessage(role, text, meta = '', extraClass = '') {
       if (emptyState) emptyState.classList.add('hidden');
       const wrap = document.createElement('div');
-      wrap.className = 'msg ' + role;
+      wrap.className = 'msg ' + role + (extraClass ? ' ' + extraClass : '');
       const body = document.createElement('div');
       body.textContent = text;
       wrap.appendChild(body);
@@ -658,6 +947,85 @@ export function renderControlUi(botName = 'Doom Bot'): string {
       messagesScroll.scrollTop = messagesScroll.scrollHeight;
       return { wrap, body, metaEl };
     }
+
+    function renderMessageList(msgs) {
+      messagesEl.innerHTML = '';
+      if (!msgs || !msgs.length) {
+        messagesEl.appendChild(emptyState);
+        emptyState.classList.remove('hidden');
+        return;
+      }
+      emptyState.classList.add('hidden');
+      msgs.forEach((m) => {
+        if (!m || (m.role !== 'user' && m.role !== 'assistant')) return;
+        const txt = extractMessageText(m.content);
+        if (!txt) return;
+        addMessage(m.role, txt, m.meta || '', m.isError ? 'is-error' : '');
+      });
+    }
+
+    function populateSessionSelect(selectedId) {
+      const ids = new Set(['main']);
+      sessionsCache.forEach((s) => { if (s && s.sessionId) ids.add(s.sessionId); });
+      if (selectedId) ids.add(selectedId);
+      const active = selectedId || sessionEl.value || 'main';
+      sessionEl.innerHTML = '';
+      Array.from(ids).forEach((id) => {
+        const opt = document.createElement('option');
+        opt.value = id;
+        const meta = sessionsCache.find((s) => s.sessionId === id);
+        const label = meta && meta.title && meta.title !== id ? meta.title.slice(0, 24) : id;
+        opt.textContent = label;
+        if (id === active) opt.selected = true;
+        sessionEl.appendChild(opt);
+      });
+    }
+
+    async function loadSessions(preferredId) {
+      const active = preferredId || lsGet(cacheKey('active_session'), 'main');
+      try {
+        const d = await fetch('/api/sessions', { headers: authHeaders() }).then((r) => r.json());
+        sessionsCache = Array.isArray(d.sessions) ? d.sessions : [];
+        lsSet(cacheKey('sessions'), sessionsCache);
+      } catch {
+        sessionsCache = lsGet(cacheKey('sessions'), []);
+      }
+      populateSessionSelect(active);
+      lsSet(cacheKey('active_session'), sessionEl.value || 'main');
+    }
+
+    async function loadSessionMessages(sid) {
+      const target = sid || sessionEl.value || 'main';
+      lsSet(cacheKey('active_session'), target);
+      try {
+        const d = await fetch('/api/sessions/' + encodeURIComponent(target), { headers: authHeaders() }).then((r) => r.json());
+        const msgs = (Array.isArray(d.messages) ? d.messages : [])
+          .filter((m) => m && (m.role === 'user' || m.role === 'assistant'))
+          .map((m) => ({ role: m.role, content: extractMessageText(m.content) }))
+          .filter((m) => m.content);
+        if (msgs.length) saveCachedMessages(target, msgs);
+        const queuedForSession = getOutbox()
+          .filter((q) => q.sessionId === target)
+          .map((q) => ({ role: 'user', content: q.prompt, meta: 'Queued offline' }));
+        renderMessageList(msgs.concat(queuedForSession));
+      } catch {
+        renderMessageList(getCachedMessages(target));
+      }
+    }
+
+    sessionEl.addEventListener('change', () => loadSessionMessages(sessionEl.value));
+    document.getElementById('newSessionBtn').addEventListener('click', () => {
+      const id = 's_' + Math.random().toString(36).slice(2, 8);
+      if (!sessionsCache.some((s) => s.sessionId === id)) {
+        sessionsCache.unshift({ sessionId: id, title: id, messageCount: 0 });
+        lsSet(cacheKey('sessions'), sessionsCache);
+      }
+      populateSessionSelect(id);
+      lsSet(cacheKey('active_session'), id);
+      saveCachedMessages(id, []);
+      renderMessageList([]);
+      promptEl.focus();
+    });
 
     function appendLog(ev) {
       const item = document.createElement('div');
@@ -677,15 +1045,28 @@ export function renderControlUi(botName = 'Doom Bot'): string {
     }
 
     async function refreshHealth() {
-      const h = await fetch('/api/health', { headers: authHeaders() }).then((r) => r.json());
-      document.getElementById('modelBadge').textContent = h.provider + ' / ' + h.model;
+      try {
+        const h = await fetch('/api/health', { headers: authHeaders() }).then((r) => r.json());
+        const badge = h.provider + ' / ' + h.model;
+        document.getElementById('modelBadge').textContent = badge;
+        lsSet(cacheKey('badge'), badge);
+      } catch {
+        const cached = lsGet(cacheKey('badge'), 'Offline');
+        document.getElementById('modelBadge').textContent = cached;
+      }
     }
 
     async function loadKeys() {
-      const data = await fetch('/api/keys', { headers: authHeaders() }).then((r) => r.json());
       const list = document.getElementById('keysList');
+      let data;
+      try {
+        data = await fetch('/api/keys', { headers: authHeaders() }).then((r) => r.json());
+        lsSet(cacheKey('keys'), data);
+      } catch {
+        data = lsGet(cacheKey('keys'), { keys: [] });
+      }
       list.innerHTML = '';
-      if (!data.keys.length) {
+      if (!data.keys || !data.keys.length) {
         list.innerHTML = '<div class="muted" style="text-align:center;padding:8px;">No saved keys.</div>';
         return;
       }
@@ -730,7 +1111,10 @@ export function renderControlUi(botName = 'Doom Bot'): string {
           actBtn.className = 'btn btn-secondary';
           actBtn.textContent = 'Use';
           actBtn.onclick = async () => {
-            const ar = await fetch('/api/keys/' + encodeURIComponent(k.id) + '/activate', { method: 'POST' }).then((r) => r.json());
+            const ar = await fetch('/api/keys/' + encodeURIComponent(k.id) + '/activate', {
+              method: 'POST',
+              headers: authHeaders(),
+            }).then((r) => r.json());
             if (ar.envelope) setEnvelope(ar.envelope);
             loadKeys(); refreshHealth();
           };
@@ -741,7 +1125,10 @@ export function renderControlUi(botName = 'Doom Bot'): string {
         delBtn.className = 'btn btn-danger';
         delBtn.textContent = 'Delete';
         delBtn.onclick = async () => {
-          await fetch('/api/keys/' + encodeURIComponent(k.id), { method: 'DELETE' });
+          await fetch('/api/keys/' + encodeURIComponent(k.id), {
+            method: 'DELETE',
+            headers: authHeaders(),
+          });
           if (k.isActive) setEnvelope('');
           loadKeys(); refreshHealth();
         };
@@ -773,7 +1160,7 @@ export function renderControlUi(botName = 'Doom Bot'): string {
       setMsg(status, 'Loading models…');
       const res = await fetch('/api/keys/models', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ provider, apiKey, baseURL }),
       });
       const data = await res.json();
@@ -800,7 +1187,7 @@ export function renderControlUi(botName = 'Doom Bot'): string {
       setMsg(status, 'Testing…');
       const data = await fetch('/api/keys/test', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(payload),
       }).then((r) => r.json());
       if (data.ok) setMsg(status, 'Connected (' + data.latencyMs + 'ms)', 'ok');
@@ -819,7 +1206,7 @@ export function renderControlUi(botName = 'Doom Bot'): string {
       };
       const res = await fetch('/api/keys', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(payload),
       });
       const data = await res.json();
@@ -924,8 +1311,14 @@ export function renderControlUi(botName = 'Doom Bot'): string {
 
     async function loadMemory(q = '') {
       const url = q ? '/api/memory?q=' + encodeURIComponent(q) : '/api/memory';
-      const d = await fetch(url, { headers: authHeaders() }).then((r) => r.json());
       const list = document.getElementById('memList');
+      let d;
+      try {
+        d = await fetch(url, { headers: authHeaders() }).then((r) => r.json());
+        if (!q) lsSet(cacheKey('memory'), d);
+      } catch {
+        d = lsGet(cacheKey('memory'), { entries: [] });
+      }
       list.innerHTML = '';
       const items = d.results ? d.results.map((r) => r.entry) : (d.entries || []);
       if (!items.length) {
@@ -1008,17 +1401,24 @@ export function renderControlUi(botName = 'Doom Bot'): string {
 
     async function loadWsFile() {
       const file = document.getElementById('wsFile').value;
-      const res = await fetch('/api/workspace/' + encodeURIComponent(file)).then((r) => r.json());
-      document.getElementById('editor').value = res.content || '';
-      setMsg(document.getElementById('wsStatus'), '');
+      try {
+        const res = await fetch('/api/workspace/' + encodeURIComponent(file), { headers: authHeaders() }).then((r) => r.json());
+        document.getElementById('editor').value = res.content || '';
+        lsSet(cacheKey('persona:' + file), res.content || '');
+        setMsg(document.getElementById('wsStatus'), '');
+      } catch {
+        document.getElementById('editor').value = lsGet(cacheKey('persona:' + file), '');
+        setMsg(document.getElementById('wsStatus'), 'Showing cached copy (offline).', 'warn');
+      }
     }
     document.getElementById('wsFile').addEventListener('change', loadWsFile);
     document.getElementById('saveWsBtn').addEventListener('click', async () => {
       const file = document.getElementById('wsFile').value;
       const content = document.getElementById('editor').value;
+      lsSet(cacheKey('persona:' + file), content);
       await fetch('/api/workspace/' + encodeURIComponent(file), {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ content }),
       });
       setMsg(document.getElementById('wsStatus'), 'Saved.', 'ok');
@@ -1041,30 +1441,95 @@ export function renderControlUi(botName = 'Doom Bot'): string {
     });
 
     document.getElementById('clearBtn').addEventListener('click', async () => {
-      await fetch('/api/sessions/' + encodeURIComponent(sessionEl.value || 'main'), { method: 'DELETE' });
-      messagesEl.innerHTML = '';
-      messagesEl.appendChild(emptyState);
-      emptyState.classList.remove('hidden');
+      const sid = sessionEl.value || 'main';
+      saveCachedMessages(sid, []);
+      setOutbox(getOutbox().filter((q) => q.sessionId !== sid));
+      try {
+        await fetch('/api/sessions/' + encodeURIComponent(sid), { method: 'DELETE', headers: authHeaders() });
+      } catch {}
+      renderMessageList([]);
     });
+
+    function enqueuePrompt(sid, prompt) {
+      const items = getOutbox();
+      items.push({ id: 'q_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6), sessionId: sid, prompt, createdAt: Date.now() });
+      setOutbox(items);
+      appendCachedMessage(sid, { role: 'user', content: prompt, meta: 'Queued offline' });
+      addMessage('user', prompt, 'Queued offline');
+    }
+
+    async function flushOutbox() {
+      if (isFlushingQueue || !navigator.onLine) return;
+      const items = getOutbox();
+      if (!items.length) return;
+      isFlushingQueue = true;
+      const remaining = [];
+      for (const item of items) {
+        try {
+          const res = await fetch('/api/chat', {
+            method: 'POST',
+            headers: authHeaders({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify({ sessionId: item.sessionId, prompt: item.prompt }),
+          });
+          if (!res.ok) {
+            remaining.push(item);
+            continue;
+          }
+          const data = await res.json();
+          const msgs = getCachedMessages(item.sessionId).map((m) =>
+            m.meta === 'Queued offline' && m.content === item.prompt ? { role: 'user', content: m.content } : m
+          );
+          msgs.push({ role: 'assistant', content: data.text || '', meta: data.steps + ' step(s) · ' + data.durationMs + 'ms' });
+          saveCachedMessages(item.sessionId, msgs);
+        } catch {
+          remaining.push(item);
+        }
+      }
+      setOutbox(remaining);
+      isFlushingQueue = false;
+      if (remaining.length < items.length) {
+        await loadSessions(sessionEl.value || 'main');
+        await loadSessionMessages(sessionEl.value || 'main');
+      }
+    }
+
+    flushQueueBtn.addEventListener('click', flushOutbox);
+    window.addEventListener('online', () => {
+      updateOfflineUI();
+      refreshHealth();
+      flushOutbox();
+    });
+    window.addEventListener('offline', updateOfflineUI);
 
     document.getElementById('chatForm').addEventListener('submit', async (e) => {
       e.preventDefault();
       const prompt = promptEl.value.trim();
       if (!prompt) return;
+      const sid = sessionEl.value || 'main';
       promptEl.value = '';
+
+      if (!navigator.onLine) {
+        enqueuePrompt(sid, prompt);
+        return;
+      }
+
       sendBtn.disabled = true;
       addMessage('user', prompt);
+      appendCachedMessage(sid, { role: 'user', content: prompt });
       const botMsg = addMessage('assistant', '');
 
       try {
         const res = await fetch('/api/chat/stream', {
           method: 'POST',
           headers: authHeaders({ 'Content-Type': 'application/json' }),
-          body: JSON.stringify({ sessionId: sessionEl.value || 'main', prompt }),
+          body: JSON.stringify({ sessionId: sid, prompt }),
         });
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
         let buffer = '';
+        let finalText = '';
+        let finalMeta = '';
+        let hadError = false;
         while (true) {
           const { value, done } = await reader.read();
           if (done) break;
@@ -1077,20 +1542,33 @@ export function renderControlUi(botName = 'Doom Bot'): string {
             if (!dataLine) continue;
             const data = JSON.parse(dataLine[1]);
             if (evLine && evLine[1] === 'delta') {
-              botMsg.body.textContent += data.delta;
+              finalText += data.delta;
+              botMsg.body.textContent = finalText;
               messagesScroll.scrollTop = messagesScroll.scrollHeight;
             } else if (evLine && evLine[1] === 'done') {
-              botMsg.metaEl.textContent = data.steps + ' step(s) · ' + data.durationMs + 'ms';
+              finalMeta = data.steps + ' step(s) · ' + data.durationMs + 'ms';
+              botMsg.metaEl.textContent = finalMeta;
               botMsg.metaEl.classList.remove('hidden');
             } else if (evLine && evLine[1] === 'error') {
+              hadError = true;
+              finalText = data.error;
               botMsg.wrap.classList.add('is-error');
               botMsg.body.textContent = data.error;
             }
           }
         }
+        if (finalText) {
+          appendCachedMessage(sid, { role: 'assistant', content: finalText, meta: finalMeta, isError: hadError });
+        }
+        if (!hadError) loadSessions(sid);
       } catch (err) {
-        botMsg.wrap.classList.add('is-error');
-        botMsg.body.textContent = err.message || 'Request failed';
+        if (!navigator.onLine || (err && err.name === 'TypeError')) {
+          botMsg.wrap.remove();
+          enqueuePrompt(sid, prompt);
+        } else {
+          botMsg.wrap.classList.add('is-error');
+          botMsg.body.textContent = err.message || 'Request failed';
+        }
       } finally {
         sendBtn.disabled = false;
         promptEl.focus();
@@ -1108,13 +1586,23 @@ export function renderControlUi(botName = 'Doom Bot'): string {
     drawerBackdrop.addEventListener('click', () => setDrawer(false));
     document.addEventListener('keydown', (e) => { if (e.key === 'Escape') setDrawer(false); });
 
-    refreshHealth();
-    loadKeys();
-    fetch('/api/traces?limit=25').then((r) => r.json()).then((d) => {
-      (d.events || []).forEach(appendLog);
-    });
-    const es = new EventSource('/api/traces/stream');
-    es.onmessage = (m) => { try { appendLog(JSON.parse(m.data)); } catch {} };
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.register('/sw.js').catch(() => {});
+    }
+
+    (async () => {
+      checkAuthErrorParam();
+      await loadAuth();
+      await Promise.all([refreshHealth(), loadKeys(), loadSessions()]);
+      await loadSessionMessages(sessionEl.value || 'main');
+      if (navigator.onLine) flushOutbox();
+      try {
+        const d = await fetch('/api/traces?limit=25', { headers: authHeaders() }).then((r) => r.json());
+        (d.events || []).forEach(appendLog);
+        const es = new EventSource('/api/traces/stream');
+        es.onmessage = (m) => { try { appendLog(JSON.parse(m.data)); } catch {} };
+      } catch {}
+    })();
   </script>
 </body>
 </html>`;
